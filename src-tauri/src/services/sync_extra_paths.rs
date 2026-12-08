@@ -1328,7 +1328,8 @@ mod tests {
             "hooks/CON.txt",
             "hooks/nul",
             "hooks/trailing.",
-            "hooks/trailing ",
+            "hooks /guard.sh",
+            "hooks/trailing /",
         ] {
             assert!(
                 normalize_and_validate_relative_path(bad).is_err(),
