@@ -1004,10 +1004,27 @@
       "hint": "路径列表保存在数据库中并随云同步下发到各设备；仅支持相对路径且自动跳过符号链接。修改本地文件后请手动点击上传（自动同步仅监听数据库变更），并避免添加 skills、缓存、日志或会话等大目录。",
       "roots": {
         "claude": "Claude Code",
+        "claudeDesktop": "Claude Desktop",
+        "codex": "Codex",
+        "gemini": "Gemini CLI",
+        "grokbuild": "Grok Build",
+        "opencode": "OpenCode",
+        "openclaw": "OpenClaw",
+        "hermes": "Hermes",
+        "pi": "Pi",
+        "mcode": "MiniMax Code",
+        "kimi": "Kimi Code",
+        "dsh": "DeepSeek Harness",
         "agyCli": "Antigravity CLI",
         "agyConfig": "Antigravity 共享配置",
+        "agyDesktop": "Antigravity 桌面端",
+        "omp": "Oh My Pi",
+        "copilot": "Copilot CLI",
+        "workbuddy": "WorkBuddy",
         "codebuddy": "CodeBuddy",
-        "qoder": "Qoder CLI (国际版)"
+        "zcode": "ZCode",
+        "qoder": "Qoder CLI (国际版)",
+        "qoderCn": "Qoder CLI (国内版)"
       },
       "errors": {
         "empty": "路径不能为空",

@@ -1004,10 +1004,27 @@
       "hint": "路徑清單儲存在資料庫中並隨雲端同步下發至各裝置；僅支援相對路徑且自動略過符號連結。修改本機檔案後請手動點擊上傳（自動同步僅監聽資料庫變更），並避免加入 skills、快取、日誌或工作階段等大型目錄。",
       "roots": {
         "claude": "Claude Code",
+        "claudeDesktop": "Claude Desktop",
+        "codex": "Codex",
+        "gemini": "Gemini CLI",
+        "grokbuild": "Grok Build",
+        "opencode": "OpenCode",
+        "openclaw": "OpenClaw",
+        "hermes": "Hermes",
+        "pi": "Pi",
+        "mcode": "MiniMax Code",
+        "kimi": "Kimi Code",
+        "dsh": "DeepSeek Harness",
         "agyCli": "Antigravity CLI",
         "agyConfig": "Antigravity 共享設定",
+        "agyDesktop": "Antigravity 桌面版",
+        "omp": "Oh My Pi",
+        "copilot": "Copilot CLI",
+        "workbuddy": "WorkBuddy",
         "codebuddy": "CodeBuddy",
-        "qoder": "Qoder CLI (國際版)"
+        "zcode": "ZCode",
+        "qoder": "Qoder CLI (國際版)",
+        "qoderCn": "Qoder CLI (國內版)"
       },
       "errors": {
         "empty": "路徑不能為空",

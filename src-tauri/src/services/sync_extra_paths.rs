@@ -1,7 +1,7 @@
 //! 自定义云同步路径的校验、打包（`extra.zip`）与事务式还原。
 //!
-//! 仅允许在受控的 5 个应用配置根目录下同步相对路径，复用与 `skills.zip` 相同的
-//! 体积/条目上限与「同文件系统 staging → 原子 rename → 失败逆序回滚」语义。
+//! 覆盖全部受支持应用的配置根目录，仅允许在受控根目录下同步相对路径，复用与
+//! `skills.zip` 相同的体积/条目上限与「同文件系统 staging → 原子 rename → 失败逆序回滚」语义。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -13,6 +13,7 @@ use tempfile::{tempdir, Builder, TempDir};
 use zip::write::SimpleFileOptions;
 use zip::DateTime;
 
+use crate::app_config::AppType;
 use crate::error::AppError;
 use crate::services::skill::SkillService;
 use crate::services::sync_protocol::{
@@ -20,7 +21,7 @@ use crate::services::sync_protocol::{
 };
 
 /// 最多允许配置的自定义同步路径条数。
-pub const MAX_SYNC_EXTRA_PATHS: usize = 64;
+pub const MAX_SYNC_EXTRA_PATHS: usize = 128;
 
 /// `extra.zip` 内统一顶层命名空间，便于区分与校验归档条目。
 pub(crate) const EXTRA_ARCHIVE_PREFIX: &str = "_extra";
@@ -38,59 +39,191 @@ fn default_enabled() -> bool {
     true
 }
 
-/// 受支持的自定义同步根目录。
+/// 受支持的自定义同步根目录（覆盖全部应用及多目录/双版本）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncExtraRoot {
     /// Claude Code 配置目录（默认 `~/.claude`）
     Claude,
+    /// Claude Desktop 配置库目录（默认 `.../Claude-3p/configLibrary`）
+    ClaudeDesktop,
+    /// Codex 配置目录（默认 `~/.codex`）
+    Codex,
+    /// Gemini CLI 配置目录（默认 `~/.gemini`）
+    Gemini,
+    /// Grok Build 配置目录（默认 `~/.grok`）
+    Grokbuild,
+    /// OpenCode 配置目录（默认 `~/.config/opencode`）
+    Opencode,
+    /// OpenClaw 配置目录（默认 `~/.openclaw`）
+    Openclaw,
+    /// Hermes 配置目录（默认 `~/.hermes` / `%LOCALAPPDATA%\hermes`）
+    Hermes,
+    /// Pi 配置目录（默认 `~/.pi/agent`）
+    Pi,
+    /// MiniMax Code 配置目录（默认 `~/.minimax`）
+    Mcode,
+    /// Kimi Code 配置目录（默认 `~/.kimi-code`）
+    Kimi,
+    /// DeepSeek Harness 配置目录（默认 `~/.dsh`）
+    Dsh,
     /// Antigravity CLI 数据目录（默认 `~/.gemini/antigravity-cli`）
     AgyCli,
     /// Antigravity 共享配置目录（默认 `~/.gemini/config`）
     AgyConfig,
+    /// Antigravity 桌面端数据目录（默认 `~/.gemini/antigravity`）
+    AgyDesktop,
+    /// Oh My Pi 配置目录（默认 `~/.omp/agent`）
+    Omp,
+    /// Copilot CLI 配置目录（默认 `~/.copilot`）
+    Copilot,
+    /// WorkBuddy 配置目录（默认 `~/.workbuddy`）
+    Workbuddy,
     /// CodeBuddy 配置目录（默认 `~/.codebuddy`）
     Codebuddy,
+    /// ZCode 配置目录（默认 `~/.zcode`）
+    Zcode,
     /// Qoder CLI 国际版配置目录（默认 `~/.qoder`）
     Qoder,
+    /// Qoder CLI 国内版配置目录（默认 `~/.qoder-cn`）
+    QoderCn,
 }
 
 impl SyncExtraRoot {
-    pub const ALL: [SyncExtraRoot; 5] = [
+    /// 全部受支持的自定义同步根目录，顺序与 `AppType::ALL` 一致。
+    pub const ALL: [SyncExtraRoot; 22] = [
         SyncExtraRoot::Claude,
+        SyncExtraRoot::ClaudeDesktop,
+        SyncExtraRoot::Codex,
+        SyncExtraRoot::Gemini,
+        SyncExtraRoot::Grokbuild,
+        SyncExtraRoot::Opencode,
+        SyncExtraRoot::Openclaw,
+        SyncExtraRoot::Hermes,
+        SyncExtraRoot::Pi,
+        SyncExtraRoot::Mcode,
+        SyncExtraRoot::Kimi,
+        SyncExtraRoot::Dsh,
         SyncExtraRoot::AgyCli,
         SyncExtraRoot::AgyConfig,
+        SyncExtraRoot::AgyDesktop,
+        SyncExtraRoot::Omp,
+        SyncExtraRoot::Copilot,
+        SyncExtraRoot::Workbuddy,
         SyncExtraRoot::Codebuddy,
+        SyncExtraRoot::Zcode,
         SyncExtraRoot::Qoder,
+        SyncExtraRoot::QoderCn,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::ClaudeDesktop => "claude_desktop",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Grokbuild => "grokbuild",
+            Self::Opencode => "opencode",
+            Self::Openclaw => "openclaw",
+            Self::Hermes => "hermes",
+            Self::Pi => "pi",
+            Self::Mcode => "mcode",
+            Self::Kimi => "kimi",
+            Self::Dsh => "dsh",
             Self::AgyCli => "agy_cli",
             Self::AgyConfig => "agy_config",
+            Self::AgyDesktop => "agy_desktop",
+            Self::Omp => "omp",
+            Self::Copilot => "copilot",
+            Self::Workbuddy => "workbuddy",
             Self::Codebuddy => "codebuddy",
+            Self::Zcode => "zcode",
             Self::Qoder => "qoder",
+            Self::QoderCn => "qoder_cn",
         }
     }
 
     pub fn from_str_id(value: &str) -> Option<Self> {
         match value {
             "claude" => Some(Self::Claude),
+            "claude_desktop" => Some(Self::ClaudeDesktop),
+            "codex" => Some(Self::Codex),
+            "gemini" => Some(Self::Gemini),
+            "grokbuild" => Some(Self::Grokbuild),
+            "opencode" => Some(Self::Opencode),
+            "openclaw" => Some(Self::Openclaw),
+            "hermes" => Some(Self::Hermes),
+            "pi" => Some(Self::Pi),
+            "mcode" => Some(Self::Mcode),
+            "kimi" => Some(Self::Kimi),
+            "dsh" => Some(Self::Dsh),
             "agy_cli" => Some(Self::AgyCli),
             "agy_config" => Some(Self::AgyConfig),
+            "agy_desktop" => Some(Self::AgyDesktop),
+            "omp" => Some(Self::Omp),
+            "copilot" => Some(Self::Copilot),
+            "workbuddy" => Some(Self::Workbuddy),
             "codebuddy" => Some(Self::Codebuddy),
+            "zcode" => Some(Self::Zcode),
             "qoder" => Some(Self::Qoder),
+            "qoder_cn" => Some(Self::QoderCn),
             _ => None,
         }
     }
 
-    pub fn resolve_dir(self) -> PathBuf {
+    /// 返回当前自定义同步根目录对应的应用类型。
+    pub const fn app_type(self) -> AppType {
         match self {
-            Self::Claude => crate::config::get_claude_config_dir(),
-            Self::AgyCli => crate::agy_config::agy_dir(),
-            Self::AgyConfig => crate::agy_config::customizations_dir(),
-            Self::Codebuddy => crate::codebuddy_config::data_dir(),
-            Self::Qoder => crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global),
+            Self::Claude => AppType::Claude,
+            Self::ClaudeDesktop => AppType::ClaudeDesktop,
+            Self::Codex => AppType::Codex,
+            Self::Gemini => AppType::Gemini,
+            Self::Grokbuild => AppType::GrokBuild,
+            Self::Opencode => AppType::OpenCode,
+            Self::Openclaw => AppType::OpenClaw,
+            Self::Hermes => AppType::Hermes,
+            Self::Pi => AppType::Pi,
+            Self::Mcode => AppType::Mcode,
+            Self::Kimi => AppType::Kimi,
+            Self::Dsh => AppType::Dsh,
+            Self::AgyCli | Self::AgyConfig | Self::AgyDesktop => AppType::Agy,
+            Self::Omp => AppType::Omp,
+            Self::Copilot => AppType::Copilot,
+            Self::Workbuddy => AppType::WorkBuddy,
+            Self::Codebuddy => AppType::Codebuddy,
+            Self::Zcode => AppType::ZCode,
+            Self::Qoder | Self::QoderCn => AppType::Qoder,
+        }
+    }
+
+    pub fn resolve_dir(self) -> Result<PathBuf, AppError> {
+        match self {
+            Self::Claude => Ok(crate::config::get_claude_config_dir()),
+            Self::ClaudeDesktop => crate::claude_desktop_config::get_config_library_path(),
+            Self::Codex => Ok(crate::codex_config::get_codex_config_dir()),
+            Self::Gemini => Ok(crate::gemini_config::get_gemini_dir()),
+            Self::Grokbuild => Ok(crate::grok_config::get_grok_config_dir()),
+            Self::Opencode => Ok(crate::opencode_config::get_opencode_dir()),
+            Self::Openclaw => Ok(crate::openclaw_config::get_openclaw_dir()),
+            Self::Hermes => Ok(crate::hermes_config::get_hermes_dir()),
+            Self::Pi => crate::pi_config::get_pi_agent_dir(),
+            Self::Mcode => Ok(crate::mcode_config::data_dir()),
+            Self::Kimi => Ok(crate::kimi_config::data_dir()),
+            Self::Dsh => Ok(crate::dsh_config::data_dir()),
+            Self::AgyCli => Ok(crate::agy_config::agy_dir()),
+            Self::AgyConfig => Ok(crate::agy_config::customizations_dir()),
+            Self::AgyDesktop => Ok(crate::agy_config::desktop_dir()),
+            Self::Omp => crate::omp_config::get_omp_agent_dir(),
+            Self::Copilot => Ok(crate::copilot_config::copilot_dir()),
+            Self::Workbuddy => Ok(crate::workbuddy_config::data_dir()),
+            Self::Codebuddy => Ok(crate::codebuddy_config::data_dir()),
+            Self::Zcode => Ok(crate::zcode_config::get_zcode_dir()),
+            Self::Qoder => Ok(crate::qoder_config::data_dir(
+                crate::qoder_config::QoderEdition::Global,
+            )),
+            Self::QoderCn => Ok(crate::qoder_config::data_dir(
+                crate::qoder_config::QoderEdition::Cn,
+            )),
         }
     }
 }
@@ -114,12 +247,26 @@ pub struct SyncExtraRootInfo {
 }
 
 /// 列出全部受支持的根目录及其当前本机解析路径。
+///
+/// 单个应用若因平台限制或无效环境变量无法解析，仅记日志并返回空路径，避免阻断其他应用展示。
 pub fn list_sync_extra_roots() -> Vec<SyncExtraRootInfo> {
     SyncExtraRoot::ALL
         .iter()
-        .map(|root| SyncExtraRootInfo {
-            id: *root,
-            resolved_dir: root.resolve_dir().to_string_lossy().into_owned(),
+        .map(|root| {
+            let resolved_dir = match root.resolve_dir() {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(err) => {
+                    log::warn!(
+                        "[Sync] Failed to resolve custom sync root {}: {err}",
+                        root.as_str()
+                    );
+                    String::new()
+                }
+            };
+            SyncExtraRootInfo {
+                id: *root,
+                resolved_dir,
+            }
         })
         .collect()
 }
@@ -301,7 +448,86 @@ fn is_nested_path(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// 校验已启用的自定义同步路径在本机解析后是否存在跨根目录的物理路径重叠。
+///
+/// 例如默认目录下 `gemini`（`~/.gemini`）包含 `agy_cli` / `agy_config` / `agy_desktop`，
+/// 或用户把多个应用目录覆盖到同一/父子目录时，保存前提前拦截互相覆盖风险。
+pub fn validate_no_resolved_path_overlaps(entries: &[SyncExtraPathEntry]) -> Result<(), AppError> {
+    validate_no_resolved_path_overlaps_with_roots(entries, |root| root.resolve_dir(), false)
+}
+
+fn validate_no_resolved_path_overlaps_with_roots(
+    entries: &[SyncExtraPathEntry],
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    fail_on_resolve_error: bool,
+) -> Result<(), AppError> {
+    let mut resolved: Vec<(&SyncExtraPathEntry, PathBuf)> = Vec::new();
+    for entry in entries.iter().filter(|e| e.enabled) {
+        let root_dir = match resolve_root(entry.root) {
+            Ok(dir) => dir,
+            Err(err) => {
+                if fail_on_resolve_error {
+                    return Err(resolve_root_dir_error(entry.root, err));
+                }
+                log::warn!(
+                    "[Sync] Skipping overlap check for unresolved root {}: {err}",
+                    entry.root.as_str()
+                );
+                continue;
+            }
+        };
+        let target = join_relative_path(&root_dir, &entry.path);
+        let canonical_target = canonical_or_normalized_path(&target);
+        for (prev_entry, prev_target) in &resolved {
+            if paths_overlap(prev_target, &canonical_target) {
+                return Err(resolved_overlap_error(prev_entry, entry));
+            }
+        }
+        resolved.push((entry, canonical_target));
+    }
+    Ok(())
+}
+
+fn resolve_root_dir_error(root: SyncExtraRoot, err: AppError) -> AppError {
+    localized(
+        "sync.extra_paths.root_dir_unavailable",
+        format!("无法解析自定义同步根目录 {}: {err}", root.as_str()),
+        format!(
+            "Failed to resolve custom sync root directory {}: {err}",
+            root.as_str()
+        ),
+    )
+}
+
+fn resolved_overlap_error(first: &SyncExtraPathEntry, second: &SyncExtraPathEntry) -> AppError {
+    localized(
+        "sync.extra_paths.resolved_overlap",
+        format!(
+            "自定义同步路径解析到重叠的实际目录或文件（{} / {} 与 {} / {}）",
+            first.root.as_str(),
+            first.path,
+            second.root.as_str(),
+            second.path
+        ),
+        format!(
+            "Custom sync paths resolve to overlapping filesystem targets ({} / {} and {} / {})",
+            first.root.as_str(),
+            first.path,
+            second.root.as_str(),
+            second.path
+        ),
+    )
+}
+
 // ─── 打包（extra.zip） ───────────────────────────────────────
+
+struct PlannedZipEntry<'a> {
+    entry: &'a SyncExtraPathEntry,
+    canonical_root: PathBuf,
+    canonical_target: PathBuf,
+    target: PathBuf,
+    is_dir: bool,
+}
 
 /// 将已启用的自定义同步路径打包为确定性 `extra.zip`。
 ///
@@ -323,7 +549,7 @@ pub(crate) fn zip_extra_paths(
 fn zip_extra_paths_with_roots(
     entries: &[SyncExtraPathEntry],
     dest_path: &Path,
-    mut resolve_root: impl FnMut(SyncExtraRoot) -> PathBuf,
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     skills_ssot_dir: Option<&Path>,
 ) -> Result<bool, AppError> {
     let mut enabled: Vec<&SyncExtraPathEntry> = entries.iter().filter(|e| e.enabled).collect();
@@ -332,29 +558,25 @@ fn zip_extra_paths_with_roots(
     }
     enabled.sort_by(|a, b| a.root.cmp(&b.root).then_with(|| a.path.cmp(&b.path)));
 
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-    }
-
-    let file = fs::File::create(dest_path).map_err(|e| AppError::io(dest_path, e))?;
-    let mut writer = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(DateTime::default());
-
     let canonical_ssot = skills_ssot_dir.map(canonical_or_normalized_path);
-    let mut state = ZipBudgetState {
-        entry_count: 0,
-        total_bytes: 0,
-    };
+    let mut plans: Vec<PlannedZipEntry<'_>> = Vec::new();
 
     for entry in enabled {
-        let root_dir = resolve_root(entry.root);
+        let root_dir =
+            resolve_root(entry.root).map_err(|err| resolve_root_dir_error(entry.root, err))?;
         if !root_dir.exists() {
             continue;
         }
         let target = join_relative_path(&root_dir, &entry.path);
-        if fs::symlink_metadata(&target).is_err() {
+        let Ok(metadata) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            log::warn!(
+                "[Sync] Skipping symlink extra path: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            );
             continue;
         }
         if has_symlink_in_relative_chain(&root_dir, &entry.path) {
@@ -368,7 +590,7 @@ fn zip_extra_paths_with_roots(
 
         let canonical_root = canonical_or_normalized_path(&root_dir);
         let canonical_target = canonical_or_normalized_path(&target);
-        if !canonical_target.starts_with(&canonical_root) {
+        if !path_is_within_root(&canonical_target, &canonical_root) {
             log::warn!(
                 "[Sync] Skipping extra path escaping root: {} / {}",
                 entry.root.as_str(),
@@ -387,25 +609,52 @@ fn zip_extra_paths_with_roots(
             );
             continue;
         }
-
-        let archive_prefix = format!(
-            "{EXTRA_ARCHIVE_PREFIX}/{}/{}",
-            entry.root.as_str(),
-            entry.path
-        );
-        let metadata = fs::symlink_metadata(&target).map_err(|e| AppError::io(&target, e))?;
-        if metadata.file_type().is_symlink() {
-            log::warn!(
-                "[Sync] Skipping symlink extra path: {} / {}",
-                entry.root.as_str(),
-                entry.path
-            );
+        if !metadata.is_dir() && !metadata.is_file() {
             continue;
         }
+        for prev in &plans {
+            if paths_overlap(&prev.canonical_target, &canonical_target) {
+                return Err(resolved_overlap_error(prev.entry, entry));
+            }
+        }
+        plans.push(PlannedZipEntry {
+            entry,
+            canonical_root,
+            canonical_target,
+            target,
+            is_dir: metadata.is_dir(),
+        });
+    }
 
-        if metadata.is_dir() {
+    if plans.is_empty() {
+        return Ok(false);
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+    }
+
+    let file = fs::File::create(dest_path).map_err(|e| AppError::io(dest_path, e))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(DateTime::default());
+
+    let mut state = ZipBudgetState {
+        entry_count: 0,
+        total_bytes: 0,
+    };
+
+    for plan in plans {
+        let archive_prefix = format!(
+            "{EXTRA_ARCHIVE_PREFIX}/{}/{}",
+            plan.entry.root.as_str(),
+            plan.entry.path
+        );
+
+        if plan.is_dir {
             let mut visited = HashSet::new();
-            mark_visited_dir(&canonical_target, &mut visited)?;
+            mark_visited_dir(&plan.canonical_target, &mut visited)?;
             state.record_entry()?;
             writer
                 .add_directory(format!("{archive_prefix}/"), options)
@@ -417,16 +666,22 @@ fn zip_extra_paths_with_roots(
                     )
                 })?;
             zip_extra_dir_recursive(
-                &canonical_root,
-                &canonical_target,
+                &plan.canonical_root,
+                &plan.canonical_target,
                 &archive_prefix,
                 &mut writer,
                 options,
                 &mut visited,
                 &mut state,
             )?;
-        } else if metadata.is_file() {
-            write_regular_file_to_zip(&target, &archive_prefix, &mut writer, options, &mut state)?;
+        } else {
+            write_regular_file_to_zip(
+                &plan.target,
+                &archive_prefix,
+                &mut writer,
+                options,
+                &mut state,
+            )?;
         }
     }
 
@@ -518,7 +773,7 @@ fn zip_extra_dir_recursive(
 
         if file_type.is_dir() {
             let canonical_child = canonical_or_normalized_path(&path);
-            if !canonical_child.starts_with(canonical_root) {
+            if !path_is_within_root(&canonical_child, canonical_root) {
                 log::warn!(
                     "[Sync] Skipping directory escaping root in extra sync path: {}",
                     path.display()
@@ -912,10 +1167,18 @@ fn rollback_single_target(item: &AppliedTargetBackup) -> Result<(), AppError> {
     Ok(())
 }
 
+struct PlannedApplyEntry<'a> {
+    entry: &'a SyncExtraPathEntry,
+    source: PathBuf,
+    target: PathBuf,
+    canonical_target: PathBuf,
+}
+
 /// 按已校验的路径列表将暂存归档原子还原到本地应用目录。
 ///
 /// 仅还原 `enabled == true` 且归档中实际存在的项；未启用或归档中不存在的项保持本机原状。
-/// 任一项失败会立即逆序回滚前面所有已替换项。
+/// 在接触本机任何文件前完成根目录解析、符号链接链和跨根物理路径重叠预检；
+/// 任一项替换失败会立即逆序回滚前面所有已替换项。
 pub(crate) fn apply_staged_extra_paths(
     staged: &StagedExtraArchive,
     entries: &[SyncExtraPathEntry],
@@ -932,13 +1195,11 @@ pub(crate) fn apply_staged_extra_paths(
 fn apply_staged_extra_paths_with_roots(
     staged: &StagedExtraArchive,
     entries: &[SyncExtraPathEntry],
-    mut resolve_root: impl FnMut(SyncExtraRoot) -> PathBuf,
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     skills_ssot_dir: Option<&Path>,
 ) -> Result<ExtraPathsBackup, AppError> {
     let canonical_ssot = skills_ssot_dir.map(canonical_or_normalized_path);
-    let mut backup = ExtraPathsBackup {
-        targets: Vec::new(),
-    };
+    let mut plans: Vec<PlannedApplyEntry<'_>> = Vec::new();
 
     for entry in entries.iter().filter(|e| e.enabled) {
         let source = staged.entry_source(entry.root, &entry.path);
@@ -946,11 +1207,12 @@ fn apply_staged_extra_paths_with_roots(
             continue;
         }
 
-        let root_dir = resolve_root(entry.root);
+        let root_dir =
+            resolve_root(entry.root).map_err(|err| resolve_root_dir_error(entry.root, err))?;
         let target = join_relative_path(&root_dir, &entry.path);
 
         if has_symlink_in_relative_chain(&root_dir, &entry.path) {
-            let err = localized(
+            return Err(localized(
                 "sync.extra_paths.target_symlink",
                 format!(
                     "目标路径或其父目录包含符号链接，已拒绝覆盖: {} / {}",
@@ -962,23 +1224,42 @@ fn apply_staged_extra_paths_with_roots(
                     entry.root.as_str(),
                     entry.path
                 ),
-            );
-            return Err(rollback_and_wrap_error(backup, err));
+            ));
         }
 
-        if let Some(ssot) = canonical_ssot.as_deref() {
-            let canonical_target = canonical_or_normalized_path(&target);
-            if paths_overlap(&canonical_target, ssot) {
-                log::warn!(
-                    "[Sync] Skipping restore of extra path overlapping Skills SSOT: {} / {}",
-                    entry.root.as_str(),
-                    entry.path
-                );
-                continue;
+        let canonical_target = canonical_or_normalized_path(&target);
+        if canonical_ssot
+            .as_deref()
+            .is_some_and(|ssot| paths_overlap(&canonical_target, ssot))
+        {
+            log::warn!(
+                "[Sync] Skipping restore of extra path overlapping Skills SSOT: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            );
+            continue;
+        }
+
+        for prev in &plans {
+            if paths_overlap(&prev.canonical_target, &canonical_target) {
+                return Err(resolved_overlap_error(prev.entry, entry));
             }
         }
 
-        match replace_single_target(&source, &target) {
+        plans.push(PlannedApplyEntry {
+            entry,
+            source,
+            target,
+            canonical_target,
+        });
+    }
+
+    let mut backup = ExtraPathsBackup {
+        targets: Vec::new(),
+    };
+
+    for plan in plans {
+        match replace_single_target(&plan.source, &plan.target) {
             Ok(applied) => backup.targets.push(applied),
             Err(err) => return Err(rollback_and_wrap_error(backup, err)),
         }
@@ -1200,8 +1481,55 @@ fn canonical_or_normalized_path(path: &Path) -> PathBuf {
     base
 }
 
+fn comparable_path_components(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut root_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                let raw = prefix.as_os_str().to_string_lossy();
+                let stripped = raw
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| format!(r"\\{rest}"))
+                    .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+                    .unwrap_or_else(|| raw.into_owned());
+                parts.push(stripped.to_lowercase());
+                root_depth = parts.len();
+            }
+            Component::RootDir => {
+                parts.push("/".to_string());
+                root_depth = parts.len();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.len() > root_depth {
+                    parts.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().to_lowercase());
+            }
+        }
+    }
+    parts
+}
+
+fn path_is_within_root(target: &Path, root: &Path) -> bool {
+    let target_parts = comparable_path_components(target);
+    let root_parts = comparable_path_components(root);
+    !root_parts.is_empty()
+        && target_parts.len() >= root_parts.len()
+        && target_parts[..root_parts.len()] == root_parts[..]
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let a_parts = comparable_path_components(a);
+    let b_parts = comparable_path_components(b);
+    if a_parts.is_empty() || b_parts.is_empty() {
+        return false;
+    }
+    let shared = a_parts.len().min(b_parts.len());
+    a_parts[..shared] == b_parts[..shared]
 }
 
 fn mark_visited_dir(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<bool, AppError> {
@@ -1289,6 +1617,75 @@ mod tests {
         }
     }
 
+    fn expected_roots_for_app(app: &AppType) -> &'static [SyncExtraRoot] {
+        match app {
+            AppType::Claude => &[SyncExtraRoot::Claude],
+            AppType::ClaudeDesktop => &[SyncExtraRoot::ClaudeDesktop],
+            AppType::Codex => &[SyncExtraRoot::Codex],
+            AppType::Gemini => &[SyncExtraRoot::Gemini],
+            AppType::GrokBuild => &[SyncExtraRoot::Grokbuild],
+            AppType::OpenCode => &[SyncExtraRoot::Opencode],
+            AppType::OpenClaw => &[SyncExtraRoot::Openclaw],
+            AppType::Hermes => &[SyncExtraRoot::Hermes],
+            AppType::Pi => &[SyncExtraRoot::Pi],
+            AppType::Mcode => &[SyncExtraRoot::Mcode],
+            AppType::Kimi => &[SyncExtraRoot::Kimi],
+            AppType::Dsh => &[SyncExtraRoot::Dsh],
+            AppType::Agy => &[
+                SyncExtraRoot::AgyCli,
+                SyncExtraRoot::AgyConfig,
+                SyncExtraRoot::AgyDesktop,
+            ],
+            AppType::Omp => &[SyncExtraRoot::Omp],
+            AppType::Copilot => &[SyncExtraRoot::Copilot],
+            AppType::WorkBuddy => &[SyncExtraRoot::Workbuddy],
+            AppType::Codebuddy => &[SyncExtraRoot::Codebuddy],
+            AppType::ZCode => &[SyncExtraRoot::Zcode],
+            AppType::Qoder => &[SyncExtraRoot::Qoder, SyncExtraRoot::QoderCn],
+        }
+    }
+
+    #[test]
+    fn all_app_types_are_covered_and_roots_roundtrip() {
+        let mut expected_all = Vec::new();
+        for app in AppType::ALL.iter() {
+            let roots = expected_roots_for_app(app);
+            assert!(
+                !roots.is_empty(),
+                "app {} must map to at least one SyncExtraRoot",
+                app.as_str()
+            );
+            for &root in roots {
+                assert_eq!(root.app_type(), *app);
+                expected_all.push(root);
+            }
+        }
+        assert_eq!(SyncExtraRoot::ALL.as_slice(), expected_all.as_slice());
+
+        let mut seen_ids = HashSet::new();
+        for root in SyncExtraRoot::ALL {
+            let id = root.as_str();
+            assert!(seen_ids.insert(id), "duplicate SyncExtraRoot id: {id}");
+            assert_eq!(SyncExtraRoot::from_str_id(id), Some(root));
+
+            let serialized = serde_json::to_value(root).unwrap();
+            assert_eq!(serialized, serde_json::Value::String(id.to_string()));
+            let deserialized: SyncExtraRoot = serde_json::from_value(serialized).unwrap();
+            assert_eq!(deserialized, root);
+        }
+
+        let listed = list_sync_extra_roots();
+        assert_eq!(listed.len(), SyncExtraRoot::ALL.len());
+        for (info, expected) in listed.iter().zip(SyncExtraRoot::ALL.iter()) {
+            assert_eq!(info.id, *expected);
+            assert!(
+                !info.resolved_dir.is_empty(),
+                "expected non-empty resolved_dir for {}",
+                expected.as_str()
+            );
+        }
+    }
+
     #[test]
     fn normalize_accepts_valid_relative_paths() {
         assert_eq!(
@@ -1342,11 +1739,13 @@ mod tests {
     fn validate_list_rejects_duplicates_and_nested_within_same_root() {
         let same_name_diff_root = normalize_and_validate_extra_paths(vec![
             entry(SyncExtraRoot::Claude, "hooks", true),
+            entry(SyncExtraRoot::Codex, "hooks", true),
             entry(SyncExtraRoot::Qoder, "hooks", true),
+            entry(SyncExtraRoot::QoderCn, "hooks", true),
             entry(SyncExtraRoot::Codebuddy, "statusline.exe", true),
         ])
         .unwrap();
-        assert_eq!(same_name_diff_root.len(), 3);
+        assert_eq!(same_name_diff_root.len(), 5);
 
         assert!(normalize_and_validate_extra_paths(vec![
             entry(SyncExtraRoot::Claude, "Hooks", true),
@@ -1367,118 +1766,323 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_cross_root_resolved_path_overlaps() {
+        let tmp = tempdir().unwrap();
+        let gemini_dir = tmp.path().join(".gemini");
+        let resolve = |root: SyncExtraRoot| -> Result<PathBuf, AppError> {
+            Ok(match root {
+                SyncExtraRoot::Gemini => gemini_dir.clone(),
+                SyncExtraRoot::AgyCli => gemini_dir.join("antigravity-cli"),
+                SyncExtraRoot::AgyConfig => gemini_dir.join("config"),
+                SyncExtraRoot::AgyDesktop => gemini_dir.join("antigravity"),
+                other => tmp.path().join(other.as_str()),
+            })
+        };
+
+        // Gemini 的 config 与 AgyConfig 的子文件物理重叠
+        assert!(validate_no_resolved_path_overlaps_with_roots(
+            &[
+                entry(SyncExtraRoot::Gemini, "config", true),
+                entry(SyncExtraRoot::AgyConfig, "hooks.json", true),
+            ],
+            resolve,
+            true,
+        )
+        .is_err());
+
+        // 指向同一物理文件（含大小写差异）
+        assert!(validate_no_resolved_path_overlaps_with_roots(
+            &[
+                entry(
+                    SyncExtraRoot::Gemini,
+                    "antigravity-cli/StatusLine.exe",
+                    true
+                ),
+                entry(SyncExtraRoot::AgyCli, "statusline.exe", true),
+            ],
+            resolve,
+            true,
+        )
+        .is_err());
+
+        // 其中一条禁用时允许共存
+        assert!(validate_no_resolved_path_overlaps_with_roots(
+            &[
+                entry(SyncExtraRoot::Gemini, "config", false),
+                entry(SyncExtraRoot::AgyConfig, "hooks.json", true),
+            ],
+            resolve,
+            true,
+        )
+        .is_ok());
+
+        // 同在 ~/.gemini 家族但互不重叠的路径正常通过
+        assert!(validate_no_resolved_path_overlaps_with_roots(
+            &[
+                entry(SyncExtraRoot::Gemini, "settings.json", true),
+                entry(SyncExtraRoot::AgyCli, "statusline.exe", true),
+                entry(SyncExtraRoot::AgyConfig, "hooks.json", true),
+                entry(SyncExtraRoot::AgyDesktop, "global_workflows", true),
+            ],
+            resolve,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn zip_and_restore_multi_root_preserves_dotfiles_and_rolls_back() {
         let src_tmp = tempdir().unwrap();
         let dst_tmp = tempdir().unwrap();
 
-        let src_claude = src_tmp.path().join("claude");
-        let src_agy_cli = src_tmp.path().join("agy_cli");
-        let src_agy_cfg = src_tmp.path().join("agy_config");
-        let src_codebuddy = src_tmp.path().join("codebuddy");
-        let src_qoder = src_tmp.path().join("qoder");
+        let src_dir = |root: SyncExtraRoot| src_tmp.path().join(root.as_str());
+        let dst_dir = |root: SyncExtraRoot| dst_tmp.path().join(root.as_str());
 
-        fs::create_dir_all(src_claude.join("plugins/demo/.claude-plugin")).unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::Claude).join("plugins/demo/.claude-plugin"))
+            .unwrap();
         fs::write(
-            src_claude.join("plugins/demo/.claude-plugin/plugin.json"),
+            src_dir(SyncExtraRoot::Claude).join("plugins/demo/.claude-plugin/plugin.json"),
             r#"{"name":"demo"}"#,
         )
         .unwrap();
-        fs::create_dir_all(&src_agy_cli).unwrap();
-        fs::write(src_agy_cli.join("statusline.exe"), b"MZ-agy").unwrap();
-        fs::create_dir_all(&src_agy_cfg).unwrap();
-        fs::write(src_agy_cfg.join("hooks.json"), r#"{"hooks":[]}"#).unwrap();
-        fs::create_dir_all(&src_codebuddy).unwrap();
-        fs::write(src_codebuddy.join("statusline.sh"), "#!/bin/sh\necho ok\n").unwrap();
-        fs::create_dir_all(src_qoder.join("rules")).unwrap();
-        fs::write(src_qoder.join("rules/style.md"), "# style").unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::Codex).join("rules")).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::Codex).join("rules/default.rules"),
+            "allow-git",
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::Opencode)).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::Opencode).join("oh-my-opencode.json"),
+            r#"{"ok":true}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::Pi).join("extensions")).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::Pi).join("extensions/helper.ts"),
+            "export const x = 1;",
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::AgyCli)).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::AgyCli).join("statusline.exe"),
+            b"MZ-agy",
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::AgyConfig)).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::AgyConfig).join("hooks.json"),
+            r#"{"hooks":[]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::AgyDesktop).join("global_workflows")).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::AgyDesktop).join("global_workflows/review.md"),
+            "# review",
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::Codebuddy)).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::Codebuddy).join("statusline.sh"),
+            "#!/bin/sh\necho ok\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::Qoder).join("rules")).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::Qoder).join("rules/style.md"),
+            "# style",
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir(SyncExtraRoot::QoderCn).join("rules")).unwrap();
+        fs::write(
+            src_dir(SyncExtraRoot::QoderCn).join("rules/cn-style.md"),
+            "# cn",
+        )
+        .unwrap();
 
         let entries = vec![
             entry(SyncExtraRoot::Claude, "plugins", true),
+            entry(SyncExtraRoot::Codex, "rules", true),
+            entry(SyncExtraRoot::Opencode, "oh-my-opencode.json", true),
+            entry(SyncExtraRoot::Pi, "extensions", true),
             entry(SyncExtraRoot::AgyCli, "statusline.exe", true),
             entry(SyncExtraRoot::AgyConfig, "hooks.json", true),
+            entry(SyncExtraRoot::AgyDesktop, "global_workflows", true),
             entry(SyncExtraRoot::Codebuddy, "statusline.sh", true),
             entry(SyncExtraRoot::Qoder, "rules", true),
+            entry(SyncExtraRoot::QoderCn, "rules", true),
             entry(SyncExtraRoot::Qoder, "missing-file.txt", true),
         ];
 
         let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
-        let has_content = zip_extra_paths_with_roots(
-            &entries,
-            &zip_path,
-            |root| match root {
-                SyncExtraRoot::Claude => src_claude.clone(),
-                SyncExtraRoot::AgyCli => src_agy_cli.clone(),
-                SyncExtraRoot::AgyConfig => src_agy_cfg.clone(),
-                SyncExtraRoot::Codebuddy => src_codebuddy.clone(),
-                SyncExtraRoot::Qoder => src_qoder.clone(),
-            },
-            None,
-        )
-        .unwrap();
+        let has_content =
+            zip_extra_paths_with_roots(&entries, &zip_path, |root| Ok(src_dir(root)), None)
+                .unwrap();
         assert!(has_content);
 
         // 在目标端预置旧文件和本机独有文件，验证覆盖与回滚
-        let dst_claude = dst_tmp.path().join("claude");
-        let dst_agy_cli = dst_tmp.path().join("agy_cli");
-        let dst_agy_cfg = dst_tmp.path().join("agy_config");
-        let dst_codebuddy = dst_tmp.path().join("codebuddy");
-        let dst_qoder = dst_tmp.path().join("qoder");
-        fs::create_dir_all(&dst_agy_cli).unwrap();
-        fs::write(dst_agy_cli.join("statusline.exe"), b"OLD-BIN").unwrap();
-        fs::write(dst_agy_cli.join("local-only.txt"), "keep me").unwrap();
-
-        let raw = fs::read(&zip_path).unwrap();
-        let staged = extract_extra_zip_to_staging(&raw).unwrap();
-        let backup = apply_staged_extra_paths_with_roots(
-            &staged,
-            &entries,
-            |root| match root {
-                SyncExtraRoot::Claude => dst_claude.clone(),
-                SyncExtraRoot::AgyCli => dst_agy_cli.clone(),
-                SyncExtraRoot::AgyConfig => dst_agy_cfg.clone(),
-                SyncExtraRoot::Codebuddy => dst_codebuddy.clone(),
-                SyncExtraRoot::Qoder => dst_qoder.clone(),
-            },
-            None,
+        fs::create_dir_all(dst_dir(SyncExtraRoot::AgyCli)).unwrap();
+        fs::write(
+            dst_dir(SyncExtraRoot::AgyCli).join("statusline.exe"),
+            b"OLD-BIN",
+        )
+        .unwrap();
+        fs::write(
+            dst_dir(SyncExtraRoot::AgyCli).join("local-only.txt"),
+            "keep me",
         )
         .unwrap();
 
+        let raw = fs::read(&zip_path).unwrap();
+        let staged = extract_extra_zip_to_staging(&raw).unwrap();
+        let backup =
+            apply_staged_extra_paths_with_roots(&staged, &entries, |root| Ok(dst_dir(root)), None)
+                .unwrap();
+
         assert_eq!(
-            fs::read_to_string(dst_claude.join("plugins/demo/.claude-plugin/plugin.json")).unwrap(),
+            fs::read_to_string(
+                dst_dir(SyncExtraRoot::Claude).join("plugins/demo/.claude-plugin/plugin.json")
+            )
+            .unwrap(),
             r#"{"name":"demo"}"#
         );
         assert_eq!(
-            fs::read(dst_agy_cli.join("statusline.exe")).unwrap(),
+            fs::read_to_string(dst_dir(SyncExtraRoot::Codex).join("rules/default.rules")).unwrap(),
+            "allow-git"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir(SyncExtraRoot::Opencode).join("oh-my-opencode.json"))
+                .unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir(SyncExtraRoot::Pi).join("extensions/helper.ts")).unwrap(),
+            "export const x = 1;"
+        );
+        assert_eq!(
+            fs::read(dst_dir(SyncExtraRoot::AgyCli).join("statusline.exe")).unwrap(),
             b"MZ-agy"
         );
         assert_eq!(
-            fs::read_to_string(dst_agy_cfg.join("hooks.json")).unwrap(),
+            fs::read_to_string(dst_dir(SyncExtraRoot::AgyConfig).join("hooks.json")).unwrap(),
             r#"{"hooks":[]}"#
         );
         assert_eq!(
-            fs::read_to_string(dst_codebuddy.join("statusline.sh")).unwrap(),
+            fs::read_to_string(
+                dst_dir(SyncExtraRoot::AgyDesktop).join("global_workflows/review.md")
+            )
+            .unwrap(),
+            "# review"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir(SyncExtraRoot::Codebuddy).join("statusline.sh")).unwrap(),
             "#!/bin/sh\necho ok\n"
         );
         assert_eq!(
-            fs::read_to_string(dst_qoder.join("rules/style.md")).unwrap(),
+            fs::read_to_string(dst_dir(SyncExtraRoot::Qoder).join("rules/style.md")).unwrap(),
             "# style"
         );
         assert_eq!(
-            fs::read_to_string(dst_agy_cli.join("local-only.txt")).unwrap(),
+            fs::read_to_string(dst_dir(SyncExtraRoot::QoderCn).join("rules/cn-style.md")).unwrap(),
+            "# cn"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir(SyncExtraRoot::AgyCli).join("local-only.txt")).unwrap(),
             "keep me"
         );
 
         // 模拟后续 DB 导入失败，触发回滚
         backup.rollback().unwrap();
         assert_eq!(
-            fs::read(dst_agy_cli.join("statusline.exe")).unwrap(),
+            fs::read(dst_dir(SyncExtraRoot::AgyCli).join("statusline.exe")).unwrap(),
             b"OLD-BIN"
         );
-        assert!(!dst_claude.join("plugins").exists());
-        assert!(!dst_qoder.join("rules").exists());
+        assert!(!dst_dir(SyncExtraRoot::Claude).join("plugins").exists());
+        assert!(!dst_dir(SyncExtraRoot::Codex).join("rules").exists());
+        assert!(!dst_dir(SyncExtraRoot::Qoder).join("rules").exists());
+        assert!(!dst_dir(SyncExtraRoot::QoderCn).join("rules").exists());
         assert_eq!(
-            fs::read_to_string(dst_agy_cli.join("local-only.txt")).unwrap(),
+            fs::read_to_string(dst_dir(SyncExtraRoot::AgyCli).join("local-only.txt")).unwrap(),
             "keep me"
+        );
+    }
+
+    #[test]
+    fn zip_and_apply_reject_cross_root_overlaps_without_touching_disk() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+
+        // 源端分开，可合法打成一个归档
+        let src_claude = src_tmp.path().join("claude");
+        let src_gemini = src_tmp.path().join("gemini");
+        let src_agy_cfg = src_tmp.path().join("agy_config");
+        fs::create_dir_all(&src_claude).unwrap();
+        fs::write(src_claude.join("hooks.json"), "new-claude").unwrap();
+        fs::create_dir_all(src_gemini.join("config")).unwrap();
+        fs::write(src_gemini.join("config/hooks.json"), "from-gemini").unwrap();
+        fs::create_dir_all(&src_agy_cfg).unwrap();
+        fs::write(src_agy_cfg.join("hooks.json"), "from-agy").unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Claude, "hooks.json", true),
+            entry(SyncExtraRoot::Gemini, "config", true),
+            entry(SyncExtraRoot::AgyConfig, "hooks.json", true),
+        ];
+
+        // 若源端本身也存在重叠，打包阶段直接报错且不产生 zip
+        let overlapping_zip = src_tmp.path().join("overlap.zip");
+        let overlap_dir = src_tmp.path().join("shared-gemini");
+        fs::create_dir_all(overlap_dir.join("config")).unwrap();
+        fs::write(overlap_dir.join("config/hooks.json"), "both").unwrap();
+        assert!(zip_extra_paths_with_roots(
+            &entries[1..],
+            &overlapping_zip,
+            |root| Ok(match root {
+                SyncExtraRoot::Gemini => overlap_dir.clone(),
+                SyncExtraRoot::AgyConfig => overlap_dir.join("config"),
+                other => src_tmp.path().join(other.as_str()),
+            }),
+            None,
+        )
+        .is_err());
+        assert!(!overlapping_zip.exists());
+
+        // 源端不重叠，成功打包；目标端 gemini 与 agy_config 重叠，还原前预检拒绝且不改动 claude 旧文件
+        let valid_zip = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_roots(
+            &entries,
+            &valid_zip,
+            |root| Ok(match root {
+                SyncExtraRoot::Claude => src_claude.clone(),
+                SyncExtraRoot::Gemini => src_gemini.clone(),
+                SyncExtraRoot::AgyConfig => src_agy_cfg.clone(),
+                other => src_tmp.path().join(other.as_str()),
+            }),
+            None,
+        )
+        .unwrap());
+
+        let dst_claude = dst_tmp.path().join("claude");
+        let dst_gemini = dst_tmp.path().join(".gemini");
+        fs::create_dir_all(&dst_claude).unwrap();
+        fs::write(dst_claude.join("hooks.json"), "old-claude").unwrap();
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&valid_zip).unwrap()).unwrap();
+        assert!(apply_staged_extra_paths_with_roots(
+            &staged,
+            &entries,
+            |root| Ok(match root {
+                SyncExtraRoot::Claude => dst_claude.clone(),
+                SyncExtraRoot::Gemini => dst_gemini.clone(),
+                SyncExtraRoot::AgyConfig => dst_gemini.join("config"),
+                other => dst_tmp.path().join(other.as_str()),
+            }),
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(dst_claude.join("hooks.json")).unwrap(),
+            "old-claude"
         );
     }
 
@@ -1489,11 +2093,12 @@ mod tests {
         let has_content = zip_extra_paths_with_roots(
             &[entry(SyncExtraRoot::Claude, "nonexistent", true)],
             &zip_path,
-            |_| tmp.path().join("claude"),
+            |_| Ok(tmp.path().join("claude")),
             None,
         )
         .unwrap();
         assert!(!has_content);
+        assert!(!zip_path.exists());
     }
 
     #[test]
@@ -1528,7 +2133,10 @@ mod tests {
         let saved = db
             .set_sync_extra_paths(vec![
                 entry(SyncExtraRoot::Claude, r"hooks\guard.sh", true),
+                entry(SyncExtraRoot::Codex, "rules/default.rules", true),
+                entry(SyncExtraRoot::AgyDesktop, "global_workflows", true),
                 entry(SyncExtraRoot::Qoder, "statusline.exe", false),
+                entry(SyncExtraRoot::QoderCn, "rules", true),
             ])
             .unwrap();
         assert_eq!(saved[0].path, "hooks/guard.sh");

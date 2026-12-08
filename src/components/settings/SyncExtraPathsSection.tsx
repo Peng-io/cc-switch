@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { FolderPlus, Info, Loader2, Trash2 } from "lucide-react";
 import { toast } from "@/lib/toast";
-import { settingsApi } from "@/lib/api";
+import { settingsApi, type AppId } from "@/lib/api";
+import { AppGlyph, type AppGlyphBadge } from "@/components/shell/AppGlyph";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -16,15 +17,147 @@ import {
 } from "@/components/ui/select";
 import type { SyncExtraPathEntry, SyncExtraRoot } from "@/types";
 
-const MAX_SYNC_EXTRA_PATHS = 64;
+const MAX_SYNC_EXTRA_PATHS = 128;
 
-const SYNC_EXTRA_ROOTS: { id: SyncExtraRoot; labelKey: string }[] = [
-  { id: "claude", labelKey: "settings.syncExtraPaths.roots.claude" },
-  { id: "agy_cli", labelKey: "settings.syncExtraPaths.roots.agyCli" },
-  { id: "agy_config", labelKey: "settings.syncExtraPaths.roots.agyConfig" },
-  { id: "codebuddy", labelKey: "settings.syncExtraPaths.roots.codebuddy" },
-  { id: "qoder", labelKey: "settings.syncExtraPaths.roots.qoder" },
-];
+interface SyncExtraRootOption {
+  id: SyncExtraRoot;
+  app: AppId;
+  labelKey: string;
+  badge?: AppGlyphBadge;
+}
+
+export const SYNC_EXTRA_ROOTS = [
+  {
+    id: "claude",
+    app: "claude",
+    labelKey: "settings.syncExtraPaths.roots.claude",
+  },
+  {
+    id: "claude_desktop",
+    app: "claude-desktop",
+    labelKey: "settings.syncExtraPaths.roots.claudeDesktop",
+  },
+  {
+    id: "codex",
+    app: "codex",
+    labelKey: "settings.syncExtraPaths.roots.codex",
+  },
+  {
+    id: "gemini",
+    app: "gemini",
+    labelKey: "settings.syncExtraPaths.roots.gemini",
+  },
+  {
+    id: "grokbuild",
+    app: "grokbuild",
+    labelKey: "settings.syncExtraPaths.roots.grokbuild",
+  },
+  {
+    id: "opencode",
+    app: "opencode",
+    labelKey: "settings.syncExtraPaths.roots.opencode",
+  },
+  {
+    id: "openclaw",
+    app: "openclaw",
+    labelKey: "settings.syncExtraPaths.roots.openclaw",
+  },
+  {
+    id: "hermes",
+    app: "hermes",
+    labelKey: "settings.syncExtraPaths.roots.hermes",
+  },
+  {
+    id: "pi",
+    app: "pi",
+    labelKey: "settings.syncExtraPaths.roots.pi",
+  },
+  {
+    id: "mcode",
+    app: "mcode",
+    labelKey: "settings.syncExtraPaths.roots.mcode",
+  },
+  {
+    id: "kimi",
+    app: "kimi",
+    labelKey: "settings.syncExtraPaths.roots.kimi",
+  },
+  {
+    id: "dsh",
+    app: "dsh",
+    labelKey: "settings.syncExtraPaths.roots.dsh",
+  },
+  {
+    id: "agy_cli",
+    app: "agy",
+    badge: "terminal",
+    labelKey: "settings.syncExtraPaths.roots.agyCli",
+  },
+  {
+    id: "agy_config",
+    app: "agy",
+    labelKey: "settings.syncExtraPaths.roots.agyConfig",
+  },
+  {
+    id: "agy_desktop",
+    app: "agy",
+    badge: "desktop",
+    labelKey: "settings.syncExtraPaths.roots.agyDesktop",
+  },
+  {
+    id: "omp",
+    app: "omp",
+    labelKey: "settings.syncExtraPaths.roots.omp",
+  },
+  {
+    id: "copilot",
+    app: "copilot",
+    labelKey: "settings.syncExtraPaths.roots.copilot",
+  },
+  {
+    id: "workbuddy",
+    app: "workbuddy",
+    labelKey: "settings.syncExtraPaths.roots.workbuddy",
+  },
+  {
+    id: "codebuddy",
+    app: "codebuddy",
+    labelKey: "settings.syncExtraPaths.roots.codebuddy",
+  },
+  {
+    id: "zcode",
+    app: "zcode",
+    labelKey: "settings.syncExtraPaths.roots.zcode",
+  },
+  {
+    id: "qoder",
+    app: "qoder",
+    labelKey: "settings.syncExtraPaths.roots.qoder",
+  },
+  {
+    id: "qoder_cn",
+    app: "qoder",
+    labelKey: "settings.syncExtraPaths.roots.qoderCn",
+  },
+] as const satisfies readonly SyncExtraRootOption[];
+
+// 编译期保证全部 AppId 与全部 SyncExtraRoot 均已覆盖。
+type _AssertAllAppsCovered =
+  Exclude<AppId, (typeof SYNC_EXTRA_ROOTS)[number]["app"]> extends never
+    ? true
+    : never;
+type _AssertAllRootsCovered =
+  Exclude<SyncExtraRoot, (typeof SYNC_EXTRA_ROOTS)[number]["id"]> extends never
+    ? true
+    : never;
+const _ALL_SYNC_EXTRA_APPS_COVERED: _AssertAllAppsCovered = true;
+const _ALL_SYNC_EXTRA_ROOTS_COVERED: _AssertAllRootsCovered = true;
+void _ALL_SYNC_EXTRA_APPS_COVERED;
+void _ALL_SYNC_EXTRA_ROOTS_COVERED;
+
+const SYNC_EXTRA_ROOT_MAP = new Map<SyncExtraRoot, SyncExtraRootOption>(
+  SYNC_EXTRA_ROOTS.map((item) => [item.id, item]),
+);
 
 const WINDOWS_RESERVED_NAMES = new Set([
   "CON",
@@ -229,7 +362,7 @@ export function SyncExtraPathsSection() {
     <div className="space-y-4">
       <div className="space-y-2">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div className="sm:w-52 shrink-0">
+          <div className="sm:w-56 shrink-0">
             <Select
               value={selectedRoot}
               onValueChange={(value) => {
@@ -247,7 +380,15 @@ export function SyncExtraPathsSection() {
               <SelectContent>
                 {SYNC_EXTRA_ROOTS.map((item) => (
                   <SelectItem key={item.id} value={item.id}>
-                    {t(item.labelKey)}
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <AppGlyph
+                        app={item.app}
+                        size={14}
+                        badge={"badge" in item ? item.badge : undefined}
+                        badgeClassName="bg-popover"
+                      />
+                      <span className="truncate">{t(item.labelKey)}</span>
+                    </span>
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -311,42 +452,57 @@ export function SyncExtraPathsSection() {
         </div>
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border bg-subtle">
-          {paths.map((item, idx) => (
-            <li
-              key={`${item.root}:${item.path}`}
-              className="flex items-center justify-between gap-3 px-3 py-2.5"
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <span className="shrink-0 rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-1 border border-border">
-                  {rootLabelMap.get(item.root) ?? item.root}
-                </span>
-                <code className="truncate text-xs text-fg-1">{item.path}</code>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <Switch
-                  checked={item.enabled}
-                  onCheckedChange={(checked) => void handleToggle(idx, checked)}
-                  disabled={saveMutation.isPending}
-                  aria-label={t("settings.syncExtraPaths.toggleItem", {
-                    path: item.path,
-                  })}
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-fg-2 hover:text-destructive"
-                  onClick={() => void handleRemove(idx)}
-                  disabled={saveMutation.isPending}
-                  aria-label={t("settings.syncExtraPaths.removeItem", {
-                    path: item.path,
-                  })}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            </li>
-          ))}
+          {paths.map((item, idx) => {
+            const rootMeta = SYNC_EXTRA_ROOT_MAP.get(item.root);
+            return (
+              <li
+                key={`${item.root}:${item.path}`}
+                className="flex items-center justify-between gap-3 px-3 py-2.5"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-1 border border-border">
+                    {rootMeta && (
+                      <AppGlyph
+                        app={rootMeta.app}
+                        size={13}
+                        badge={rootMeta.badge}
+                        badgeClassName="bg-surface"
+                      />
+                    )}
+                    <span>{rootLabelMap.get(item.root) ?? item.root}</span>
+                  </span>
+                  <code className="truncate text-xs text-fg-1">
+                    {item.path}
+                  </code>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Switch
+                    checked={item.enabled}
+                    onCheckedChange={(checked) =>
+                      void handleToggle(idx, checked)
+                    }
+                    disabled={saveMutation.isPending}
+                    aria-label={t("settings.syncExtraPaths.toggleItem", {
+                      path: item.path,
+                    })}
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-fg-2 hover:text-destructive"
+                    onClick={() => void handleRemove(idx)}
+                    disabled={saveMutation.isPending}
+                    aria-label={t("settings.syncExtraPaths.removeItem", {
+                      path: item.path,
+                    })}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
 

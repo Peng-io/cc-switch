@@ -386,13 +386,30 @@ export interface RemoteSnapshotInfo {
   encryptionStatus?: RemoteEncryptionStatus;
 }
 
-// 自定义云同步路径根目录标识
+// 自定义云同步路径根目录标识（顺序与后端 SyncExtraRoot::ALL 一致）
 export type SyncExtraRoot =
   | "claude"
+  | "claude_desktop"
+  | "codex"
+  | "gemini"
+  | "grokbuild"
+  | "opencode"
+  | "openclaw"
+  | "hermes"
+  | "pi"
+  | "mcode"
+  | "kimi"
+  | "dsh"
   | "agy_cli"
   | "agy_config"
+  | "agy_desktop"
+  | "omp"
+  | "copilot"
+  | "workbuddy"
   | "codebuddy"
-  | "qoder";
+  | "zcode"
+  | "qoder"
+  | "qoder_cn";
 
 // 单条自定义云同步路径
 export interface SyncExtraPathEntry {

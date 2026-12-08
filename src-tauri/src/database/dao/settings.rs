@@ -331,6 +331,7 @@ impl Database {
     ) -> Result<Vec<crate::services::sync_extra_paths::SyncExtraPathEntry>, AppError> {
         let normalized =
             crate::services::sync_extra_paths::normalize_and_validate_extra_paths(entries)?;
+        crate::services::sync_extra_paths::validate_no_resolved_path_overlaps(&normalized)?;
         if normalized.is_empty() {
             let conn = lock_conn!(self.conn);
             conn.execute(

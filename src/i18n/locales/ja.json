@@ -1004,10 +1004,27 @@
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
         "claude": "Claude Code",
+        "claudeDesktop": "Claude Desktop",
+        "codex": "Codex",
+        "gemini": "Gemini CLI",
+        "grokbuild": "Grok Build",
+        "opencode": "OpenCode",
+        "openclaw": "OpenClaw",
+        "hermes": "Hermes",
+        "pi": "Pi",
+        "mcode": "MiniMax Code",
+        "kimi": "Kimi Code",
+        "dsh": "DeepSeek Harness",
         "agyCli": "Antigravity CLI",
         "agyConfig": "Antigravity Shared Config",
+        "agyDesktop": "Antigravity Desktop",
+        "omp": "Oh My Pi",
+        "copilot": "Copilot CLI",
+        "workbuddy": "WorkBuddy",
         "codebuddy": "CodeBuddy",
-        "qoder": "Qoder CLI (Global)"
+        "zcode": "ZCode",
+        "qoder": "Qoder CLI (Global)",
+        "qoderCn": "Qoder CLI (CN)"
       },
       "errors": {
         "empty": "Path cannot be empty",
