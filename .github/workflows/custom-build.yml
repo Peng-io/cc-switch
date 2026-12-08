@@ -1,0 +1,154 @@
+name: Custom Windows Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish build outputs to a GitHub Release in this fork"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Optional tag name when publishing a release (default: custom-<short-sha>)"
+        type: string
+        default: ""
+      run_tests:
+        description: "Run frontend checks and sync_extra_paths backend tests before building"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "custom-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (MSI + Portable)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify frontend and custom sync backend tests
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm typecheck
+          pnpm test:unit tests/components/SyncExtraPathsSection.test.tsx tests/components/WebdavSyncSection.test.tsx tests/lib/registeredCommands.test.ts
+          pnpm build:renderer
+          Push-Location src-tauri
+          try {
+            cargo test --lib sync_extra_paths
+            cargo test --lib sync_protocol
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build Tauri Windows x64 (MSI + EXE)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-no-updater.json'
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $overridePath -Encoding UTF8
+          pnpm tauri build --bundles msi -c $overridePath
+
+      - name: Package Windows assets
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.release_tag }}')) {
+            '${{ inputs.release_tag }}'.Trim()
+          } else {
+            "custom-$shortSha"
+          }
+          $safeTag = $tag -replace '[^A-Za-z0-9._-]', '-'
+          "tag=$safeTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $msi = Get-ChildItem -Path 'src-tauri/target/release/bundle/msi' -Recurse -Include *.msi -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $msi) {
+            throw 'No Windows MSI installer found under src-tauri/target/release/bundle/msi'
+          }
+          $msiDest = "CC-Switch-$safeTag-Windows-x64.msi"
+          Copy-Item $msi.FullName (Join-Path release-assets $msiDest)
+
+          $exePath = 'src-tauri/target/release/cc-switch.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Executable not found at $exePath"
+          }
+          $portableDir = 'release-assets/CC-Switch-Portable'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exePath $portableDir
+          @(
+            '# CC Switch custom portable build marker',
+            'portable=true'
+          ) | Set-Content -Path (Join-Path $portableDir 'portable.ini') -Encoding UTF8
+          $portableZip = "release-assets/CC-Switch-$safeTag-Windows-x64-Portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $portableZip -Force
+          Remove-Item -Recurse -Force $portableDir
+
+          Get-ChildItem release-assets
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: cc-switch-windows-x64-${{ steps.package.outputs.tag }}
+          path: release-assets/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.create_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = Get-ChildItem release-assets -File | Select-Object -ExpandProperty FullName
+          gh release create $env:RELEASE_TAG $assets `
+            --target $env:GITHUB_SHA `
+            --title "CC Switch $env:RELEASE_TAG" `
+            --notes "Custom Windows x64 build with multi-app custom cloud sync paths (Claude Code, Antigravity CLI/Config, CodeBuddy, Qoder CLI Global)."
