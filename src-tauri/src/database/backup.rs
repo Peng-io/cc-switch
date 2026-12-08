@@ -256,7 +256,7 @@ impl Database {
     where
         F: FnOnce(&Connection) -> Result<(), AppError>,
     {
-        self.import_sql_string_inner_with_options(
+        self.import_sql_string_inner_with_conn_options(
             sql_raw,
             SYNC_PRESERVE_TABLES,
             SQL_IMPORT_EXECUTION_TIMEOUT,
@@ -269,7 +269,7 @@ impl Database {
         sql_raw: &str,
         preserve_tables: &[&str],
     ) -> Result<String, AppError> {
-        self.import_sql_string_inner_with_hook(sql_raw, preserve_tables, |_| Ok(()))
+        self.import_sql_string_inner_with_hook(sql_raw, preserve_tables, || Ok(()))
     }
 
     fn import_sql_string_inner_with_hook<F>(
@@ -279,7 +279,7 @@ impl Database {
         on_staging_ready: F,
     ) -> Result<String, AppError>
     where
-        F: FnOnce(&Connection) -> Result<(), AppError>,
+        F: FnOnce() -> Result<(), AppError>,
     {
         self.import_sql_string_inner_with_options(
             sql_raw,
@@ -290,6 +290,24 @@ impl Database {
     }
 
     fn import_sql_string_inner_with_options<F>(
+        &self,
+        sql_raw: &str,
+        preserve_tables: &[&str],
+        execution_timeout: Duration,
+        on_staging_ready: F,
+    ) -> Result<String, AppError>
+    where
+        F: FnOnce() -> Result<(), AppError>,
+    {
+        self.import_sql_string_inner_with_conn_options(
+            sql_raw,
+            preserve_tables,
+            execution_timeout,
+            |_| on_staging_ready(),
+        )
+    }
+
+    fn import_sql_string_inner_with_conn_options<F>(
         &self,
         sql_raw: &str,
         preserve_tables: &[&str],
