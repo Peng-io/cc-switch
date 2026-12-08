@@ -34,6 +34,7 @@ import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { DirectoryInput } from "@/components/settings/DirectorySettings";
 import { ImportExportSection } from "@/components/settings/ImportExportSection";
 import { BackupListSection } from "@/components/settings/BackupListSection";
+import { SyncExtraPathsSection } from "@/components/settings/SyncExtraPathsSection";
 import { WebdavSyncSection } from "@/components/settings/WebdavSyncSection";
 import { AboutSection } from "@/components/settings/AboutSection";
 import { RoutingSection } from "@/components/settings/sections/RoutingSection";
@@ -653,6 +654,17 @@ export function SettingsPage({
                   settings={settings}
                   onAutoSave={handleAutoSave}
                 />
+              </div>
+            </SettingsBlock>
+            <SettingsBlock
+              title={t("settings.syncExtraPaths.title")}
+              help={{
+                title: t("settings.syncExtraPaths.title"),
+                body: t("settings.syncExtraPaths.description"),
+              }}
+            >
+              <div className="rounded-panel border border-border bg-surface p-5">
+                <SyncExtraPathsSection />
               </div>
             </SettingsBlock>
             <SettingsBlock

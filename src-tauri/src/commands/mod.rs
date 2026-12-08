@@ -37,6 +37,7 @@ mod settings;
 pub mod skill;
 mod stream_check;
 mod subscription;
+mod sync_extra_paths;
 mod sync_support;
 mod terminal_launch;
 mod xai_oauth;
@@ -92,6 +93,7 @@ pub use settings::*;
 pub use skill::*;
 pub use stream_check::*;
 pub use subscription::*;
+pub use sync_extra_paths::*;
 pub use terminal_launch::*;
 pub use xai_oauth::*;
 

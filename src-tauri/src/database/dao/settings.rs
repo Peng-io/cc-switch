@@ -290,4 +290,59 @@ impl Database {
             .map_err(|e| AppError::Database(format!("序列化日志配置失败: {e}")))?;
         self.set_setting("log_config", &json)
     }
+
+    // --- 自定义云同步路径 ---
+
+    const SYNC_EXTRA_PATHS_KEY: &'static str = "sync_extra_paths";
+
+    /// 从指定 SQLite 连接读取自定义同步路径列表（供暂存库校验阶段复用）。
+    pub(crate) fn read_sync_extra_paths_from_conn(
+        conn: &rusqlite::Connection,
+    ) -> Result<Vec<crate::services::sync_extra_paths::SyncExtraPathEntry>, AppError> {
+        let mut stmt = conn
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![Self::SYNC_EXTRA_PATHS_KEY])
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let Some(row) = rows.next().map_err(|e| AppError::Database(e.to_string()))? else {
+            return Ok(Vec::new());
+        };
+        let raw: String = row.get(0).map_err(|e| AppError::Database(e.to_string()))?;
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_str(&raw)
+            .map_err(|e| AppError::Database(format!("解析自定义同步路径配置失败: {e}")))
+    }
+
+    /// 获取自定义云同步路径列表。
+    pub fn get_sync_extra_paths(
+        &self,
+    ) -> Result<Vec<crate::services::sync_extra_paths::SyncExtraPathEntry>, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::read_sync_extra_paths_from_conn(&conn)
+    }
+
+    /// 校验并保存自定义云同步路径列表，返回规范化后的结果。
+    pub fn set_sync_extra_paths(
+        &self,
+        entries: Vec<crate::services::sync_extra_paths::SyncExtraPathEntry>,
+    ) -> Result<Vec<crate::services::sync_extra_paths::SyncExtraPathEntry>, AppError> {
+        let normalized =
+            crate::services::sync_extra_paths::normalize_and_validate_extra_paths(entries)?;
+        if normalized.is_empty() {
+            let conn = lock_conn!(self.conn);
+            conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![Self::SYNC_EXTRA_PATHS_KEY],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            return Ok(normalized);
+        }
+        let json = serde_json::to_string(&normalized)
+            .map_err(|e| AppError::Database(format!("序列化自定义同步路径配置失败: {e}")))?;
+        self.set_setting(Self::SYNC_EXTRA_PATHS_KEY, &json)?;
+        Ok(normalized)
+    }
 }

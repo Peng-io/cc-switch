@@ -988,6 +988,40 @@
         "confirm": "确认上传"
       }
     },
+    "syncExtraPaths": {
+      "title": "自定义同步路径",
+      "description": "除数据库与 Skills 外，额外随云同步打包还原的应用目录或文件（extra.zip）",
+      "rootLabel": "应用根目录",
+      "pathPlaceholder": "输入相对路径，例如 hooks、plugins、statusline.exe、hooks.json",
+      "add": "添加",
+      "resolvedRoot": "当前根目录：{{dir}}",
+      "empty": "暂未配置自定义同步路径。添加后，云同步上传将额外打包为 extra.zip。",
+      "saved": "自定义同步路径已保存",
+      "saveFailed": "保存自定义同步路径失败：{{error}}",
+      "toggleItem": "切换 {{path}} 的同步状态",
+      "removeItem": "删除 {{path}}",
+      "confirmUploadItem": "自定义路径（已启用 {{count}} 项，extra.zip）",
+      "hint": "路径列表保存在数据库中并随云同步下发到各设备；仅支持相对路径且自动跳过符号链接。修改本地文件后请手动点击上传（自动同步仅监听数据库变更），并避免添加 skills、缓存、日志或会话等大目录。",
+      "roots": {
+        "claude": "Claude Code",
+        "agyCli": "Antigravity CLI",
+        "agyConfig": "Antigravity 共享配置",
+        "codebuddy": "CodeBuddy",
+        "qoder": "Qoder CLI (国际版)"
+      },
+      "errors": {
+        "empty": "路径不能为空",
+        "mustBeRelative": "仅允许输入应用根目录下的相对路径（不能以 /、~ 或盘符开头）",
+        "emptySegment": "路径不能包含连续斜杠",
+        "traversal": "路径不能包含 '.' 或 '..'",
+        "trailingDotOrSpace": "路径段不能以空格或句点结尾",
+        "invalidChar": "路径包含非法字符",
+        "reservedName": "路径包含 Windows 保留名称",
+        "duplicate": "该应用下已存在相同路径",
+        "nested": "该应用下存在父子嵌套冲突的路径",
+        "tooMany": "自定义同步路径最多支持 {{max}} 条"
+      }
+    },
     "autoReload": "数据已刷新",
     "languageOptionChinese": "简体中文",
     "languageOptionTraditionalChinese": "繁體中文",

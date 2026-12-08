@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -262,6 +262,14 @@ export function WebdavSyncSection({
 }: WebdavSyncSectionProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const { data: syncExtraPaths = [] } = useQuery({
+    queryKey: ["syncExtraPaths"],
+    queryFn: () =>
+      typeof settingsApi.getSyncExtraPaths === "function"
+        ? settingsApi.getSyncExtraPaths()
+        : Promise.resolve([]),
+  });
+  const enabledExtraPathsCount = syncExtraPaths.filter((p) => p.enabled).length;
   const [actionState, setActionState] = useState<ActionState>("idle");
   const [dirty, setDirty] = useState(false);
   const [passwordTouched, setPasswordTouched] = useState(false);
@@ -1836,6 +1844,13 @@ export function WebdavSyncSection({
                 <ul className="list-disc pl-5 space-y-1 text-fg-2">
                   <li>{t("settings.webdavSync.confirmUpload.dbItem")}</li>
                   <li>{t("settings.webdavSync.confirmUpload.skillsItem")}</li>
+                  {enabledExtraPathsCount > 0 && (
+                    <li>
+                      {t("settings.syncExtraPaths.confirmUploadItem", {
+                        count: enabledExtraPathsCount,
+                      })}
+                    </li>
+                  )}
                 </ul>
                 <p className="text-fg-2">
                   {t("settings.webdavSync.confirmUpload.targetPath")}
@@ -2027,6 +2042,13 @@ export function WebdavSyncSection({
                 <ul className="list-disc pl-5 space-y-1 text-fg-2">
                   <li>{t("settings.s3Sync.confirmUpload.dbItem")}</li>
                   <li>{t("settings.s3Sync.confirmUpload.skillsItem")}</li>
+                  {enabledExtraPathsCount > 0 && (
+                    <li>
+                      {t("settings.syncExtraPaths.confirmUploadItem", {
+                        count: enabledExtraPathsCount,
+                      })}
+                    </li>
+                  )}
                 </ul>
                 <p className="text-fg-2">
                   {t("settings.s3Sync.confirmUpload.targetPath")}

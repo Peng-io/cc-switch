@@ -22,7 +22,7 @@ use super::sync_protocol::{
     validate_download_against_remote_encryption, validate_manifest_compat,
     validate_upload_against_remote_encryption, verify_artifact, ArtifactMeta, RemoteLayout,
     SyncManifest, DB_COMPAT_VERSION, MAX_MANIFEST_BYTES, MAX_SYNC_DOWNLOAD_BYTES, PROTOCOL_VERSION,
-    REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
+    REMOTE_DB_SQL, REMOTE_EXTRA_ZIP, REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
 };
 
 #[cfg(test)]
@@ -94,6 +94,13 @@ pub async fn upload(
     let skills_url = remote_file_url(settings, RemoteLayout::Current, REMOTE_SKILLS_ZIP)?;
     put_bytes(&skills_url, &auth, skills_bytes, skills_mime).await?;
 
+    if let Some(extra_zip) = snapshot.extra_zip {
+        let (extra_bytes, extra_mime) =
+            encrypt_artifact_for_upload(extra_zip, "application/zip", enc_key)?;
+        let extra_url = remote_file_url(settings, RemoteLayout::Current, REMOTE_EXTRA_ZIP)?;
+        put_bytes(&extra_url, &auth, extra_bytes, extra_mime).await?;
+    }
+
     let manifest_url = remote_file_url(settings, RemoteLayout::Current, REMOTE_MANIFEST)?;
     put_bytes(
         &manifest_url,
@@ -161,9 +168,23 @@ pub async fn download(
         &snapshot.manifest.artifacts,
     )
     .await?;
+    let extra_zip = if snapshot.manifest.artifacts.contains_key(REMOTE_EXTRA_ZIP) {
+        Some(
+            download_and_verify(
+                settings,
+                &auth,
+                snapshot.layout,
+                REMOTE_EXTRA_ZIP,
+                &snapshot.manifest.artifacts,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     // Apply snapshot
-    apply_snapshot(db, &db_sql, &skills_zip)?;
+    apply_snapshot(db, &db_sql, &skills_zip, extra_zip.as_deref())?;
 
     let manifest_hash = sha256_hex(&snapshot.manifest_bytes);
     let _persisted = persist_sync_success_best_effort(

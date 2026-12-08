@@ -988,6 +988,40 @@
         "confirm": "Подтвердить загрузку"
       }
     },
+    "syncExtraPaths": {
+      "title": "Custom Sync Paths",
+      "description": "Extra app directories or files bundled alongside the database and Skills during cloud sync (extra.zip)",
+      "rootLabel": "App Root Directory",
+      "pathPlaceholder": "Relative path, e.g. hooks, plugins, statusline.exe, hooks.json",
+      "add": "Add",
+      "resolvedRoot": "Resolved root: {{dir}}",
+      "empty": "No custom sync paths configured. Enabled entries are packed into extra.zip on cloud upload.",
+      "saved": "Custom sync paths saved",
+      "saveFailed": "Failed to save custom sync paths: {{error}}",
+      "toggleItem": "Toggle sync for {{path}}",
+      "removeItem": "Remove {{path}}",
+      "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
+      "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
+      "roots": {
+        "claude": "Claude Code",
+        "agyCli": "Antigravity CLI",
+        "agyConfig": "Antigravity Shared Config",
+        "codebuddy": "CodeBuddy",
+        "qoder": "Qoder CLI (Global)"
+      },
+      "errors": {
+        "empty": "Path cannot be empty",
+        "mustBeRelative": "Only relative paths under the app root are allowed (no leading /, ~, or drive letter)",
+        "emptySegment": "Path cannot contain consecutive slashes",
+        "traversal": "Path cannot contain '.' or '..'",
+        "trailingDotOrSpace": "Path segments cannot end with a space or dot",
+        "invalidChar": "Path contains invalid characters",
+        "reservedName": "Path contains a Windows reserved name",
+        "duplicate": "This path already exists under the selected app",
+        "nested": "Path conflicts with an existing parent or child path under the same app",
+        "tooMany": "At most {{max}} custom sync paths are allowed"
+      }
+    },
     "autoReload": "Данные обновлены",
     "languageOptionChinese": "简体中文",
     "languageOptionTraditionalChinese": "繁體中文",

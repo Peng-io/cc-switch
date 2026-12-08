@@ -241,8 +241,27 @@ impl Database {
 
     /// Import SQL generated for sync, then restore local-only tables from the
     /// current live database before replacing it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn import_sql_string_for_sync(&self, sql_raw: &str) -> Result<String, AppError> {
         self.import_sql_string_inner(sql_raw, SYNC_PRESERVE_TABLES)
+    }
+
+    /// Import SQL generated for sync, invoking `on_staging_ready` with the
+    /// validated and migrated staging database right before replacing the live DB.
+    pub(crate) fn import_sql_string_for_sync_with_staging_hook<F>(
+        &self,
+        sql_raw: &str,
+        on_staging_ready: F,
+    ) -> Result<String, AppError>
+    where
+        F: FnOnce(&Connection) -> Result<(), AppError>,
+    {
+        self.import_sql_string_inner_with_options(
+            sql_raw,
+            SYNC_PRESERVE_TABLES,
+            SQL_IMPORT_EXECUTION_TIMEOUT,
+            on_staging_ready,
+        )
     }
 
     fn import_sql_string_inner(
@@ -250,7 +269,7 @@ impl Database {
         sql_raw: &str,
         preserve_tables: &[&str],
     ) -> Result<String, AppError> {
-        self.import_sql_string_inner_with_hook(sql_raw, preserve_tables, || Ok(()))
+        self.import_sql_string_inner_with_hook(sql_raw, preserve_tables, |_| Ok(()))
     }
 
     fn import_sql_string_inner_with_hook<F>(
@@ -260,7 +279,7 @@ impl Database {
         on_staging_ready: F,
     ) -> Result<String, AppError>
     where
-        F: FnOnce() -> Result<(), AppError>,
+        F: FnOnce(&Connection) -> Result<(), AppError>,
     {
         self.import_sql_string_inner_with_options(
             sql_raw,
@@ -278,7 +297,7 @@ impl Database {
         on_staging_ready: F,
     ) -> Result<String, AppError>
     where
-        F: FnOnce() -> Result<(), AppError>,
+        F: FnOnce(&Connection) -> Result<(), AppError>,
     {
         validate_sql_import_size(sql_raw.len() as u64, MAX_SQL_IMPORT_BYTES)?;
         let sql_content = sql_raw.trim_start_matches('\u{feff}');
@@ -353,7 +372,7 @@ impl Database {
         Self::apply_schema_migrations_on_conn(&temp_conn)?;
         // 导入和同步不经过保存时的校验：坏的自定义图标在这里清掉，不带进主库
         crate::services::provider::icon::strip_invalid_custom_icons(&temp_conn)?;
-        on_staging_ready()?;
+        on_staging_ready(&temp_conn)?;
 
         let backup_file_guard = lock_backup_file_operations();
         // Keep one main-DB guard across the safety snapshot, local-table read,

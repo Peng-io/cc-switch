@@ -17,6 +17,10 @@ use tempfile::tempdir;
 use crate::error::AppError;
 use crate::services::skill::{skill_state_read_guard, skill_state_write_guard};
 use crate::services::sync_crypto;
+use crate::services::sync_extra_paths::{
+    apply_staged_extra_paths, extract_extra_zip_to_staging, normalize_and_validate_extra_paths,
+    zip_extra_paths, ExtraPathsBackup,
+};
 
 // Re-export archive functions for use by transport layers.
 pub(crate) use super::webdav_sync::archive::{
@@ -33,6 +37,7 @@ pub(crate) const DB_COMPAT_VERSION: u32 = 6;
 pub(crate) const LEGACY_DB_COMPAT_VERSION: u32 = 5;
 pub(crate) const REMOTE_DB_SQL: &str = "db.sql";
 pub(crate) const REMOTE_SKILLS_ZIP: &str = "skills.zip";
+pub(crate) const REMOTE_EXTRA_ZIP: &str = "extra.zip";
 pub(crate) const REMOTE_MANIFEST: &str = "manifest.json";
 pub(crate) const MAX_DEVICE_NAME_LEN: usize = 64;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -360,6 +365,7 @@ pub(crate) struct ArtifactMeta {
 pub(crate) struct LocalSnapshot {
     pub db_sql: Vec<u8>,
     pub skills_zip: Vec<u8>,
+    pub extra_zip: Option<Vec<u8>>,
     pub manifest_bytes: Vec<u8>,
     pub manifest_hash: String,
 }
@@ -406,6 +412,19 @@ pub(crate) fn build_local_snapshot(
     zip_skills_ssot(&skills_zip_path)?;
     let skills_zip = fs::read(&skills_zip_path).map_err(|e| AppError::io(&skills_zip_path, e))?;
 
+    // Pack enabled custom sync paths into optional deterministic extra.zip
+    let extra_paths = normalize_and_validate_extra_paths(db.get_sync_extra_paths()?)?;
+    let extra_zip = if extra_paths.iter().any(|entry| entry.enabled) {
+        let extra_zip_path = tmp.path().join(REMOTE_EXTRA_ZIP);
+        if zip_extra_paths(&extra_paths, &extra_zip_path)? {
+            Some(fs::read(&extra_zip_path).map_err(|e| AppError::io(&extra_zip_path, e))?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Build artifact map and compute hashes
     let mut artifacts = BTreeMap::new();
     artifacts.insert(
@@ -422,6 +441,15 @@ pub(crate) fn build_local_snapshot(
             size: skills_zip.len() as u64,
         },
     );
+    if let Some(ref extra_bytes) = extra_zip {
+        artifacts.insert(
+            REMOTE_EXTRA_ZIP.to_string(),
+            ArtifactMeta {
+                sha256: sha256_hex(extra_bytes),
+                size: extra_bytes.len() as u64,
+            },
+        );
+    }
 
     let encryption_key = encryption_key.trim();
     let encryption = if encryption_key.is_empty() {
@@ -455,6 +483,7 @@ pub(crate) fn build_local_snapshot(
     Ok(LocalSnapshot {
         db_sql,
         skills_zip,
+        extra_zip,
         manifest_bytes,
         manifest_hash,
     })
@@ -609,6 +638,7 @@ pub(crate) fn apply_snapshot(
     db: &crate::database::Database,
     db_sql: &[u8],
     skills_zip: &[u8],
+    extra_zip: Option<&[u8]>,
 ) -> Result<(), AppError> {
     let sql_str = std::str::from_utf8(db_sql).map_err(|e| {
         localized(
@@ -617,16 +647,52 @@ pub(crate) fn apply_snapshot(
             format!("SQL is not valid UTF-8: {e}"),
         )
     })?;
+    // Pre-validate and extract extra.zip before touching local skills or database.
+    let staged_extra = match extra_zip {
+        Some(raw) => Some(extract_extra_zip_to_staging(raw)?),
+        None => None,
+    };
+
     // Exclude installs, uninstalls, updates, and local projection while Skills
     // are backed up/replaced and the corresponding database snapshot is applied.
     let _skill_state_guard = skill_state_write_guard();
     let skills_backup = backup_current_skills()?;
 
-    // Replace skills first, then import database; roll back skills on DB failure.
-    restore_skills_zip(skills_zip)?;
+    if let Err(skills_err) = restore_skills_zip(skills_zip) {
+        return Err(skills_backup.rollback_after_import_error(skills_err));
+    }
 
-    if let Err(db_err) = db.import_sql_string_for_sync(sql_str) {
-        return Err(skills_backup.rollback_after_import_error(db_err));
+    let mut extra_backup: Option<ExtraPathsBackup> = None;
+    let db_result = db.import_sql_string_for_sync_with_staging_hook(sql_str, |staging_conn| {
+        let extra_paths = crate::database::Database::read_sync_extra_paths_from_conn(staging_conn)?;
+        let extra_paths = normalize_and_validate_extra_paths(extra_paths)?;
+        if let Some(staged) = staged_extra.as_ref() {
+            extra_backup = Some(apply_staged_extra_paths(staged, &extra_paths)?);
+        }
+        Ok(())
+    });
+
+    if let Err(db_err) = db_result {
+        let err = match extra_backup {
+            Some(backup) => match backup.rollback() {
+                Ok(()) => db_err,
+                Err(rollback_err) => localized(
+                    "sync.db_import_and_extra_rollback_failed",
+                    format!(
+                        "导入数据库失败: {db_err}; 同时回滚自定义同步路径失败: {rollback_err}"
+                    ),
+                    format!(
+                        "Database import failed: {db_err}; custom sync paths rollback also failed: {rollback_err}"
+                    ),
+                ),
+            },
+            None => db_err,
+        };
+        return Err(skills_backup.rollback_after_import_error(err));
+    }
+
+    if let Some(backup) = extra_backup {
+        backup.commit();
     }
 
     Ok(())

@@ -386,6 +386,27 @@ export interface RemoteSnapshotInfo {
   encryptionStatus?: RemoteEncryptionStatus;
 }
 
+// 自定义云同步路径根目录标识
+export type SyncExtraRoot =
+  | "claude"
+  | "agy_cli"
+  | "agy_config"
+  | "codebuddy"
+  | "qoder";
+
+// 单条自定义云同步路径
+export interface SyncExtraPathEntry {
+  root: SyncExtraRoot;
+  path: string;
+  enabled: boolean;
+}
+
+// 受支持的自定义同步根目录及其本机解析目录
+export interface SyncExtraRootInfo {
+  id: SyncExtraRoot;
+  resolvedDir: string;
+}
+
 /** 用量金额的显示方式；对应 Rust `UsageDisplaySettings`。值由前端校验兜底。 */
 export interface UsageDisplaySettings {
   /** 显示币种（见 `DISPLAY_CURRENCIES`），缺省为 USD */

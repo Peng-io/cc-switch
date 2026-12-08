@@ -4,6 +4,8 @@ import type {
   WebDavSyncSettings,
   S3SyncSettings,
   RemoteSnapshotInfo,
+  SyncExtraPathEntry,
+  SyncExtraRootInfo,
 } from "@/types";
 import type { AppId } from "./types";
 import type { AutoUpdateStatus, ReadyUpdate } from "@/lib/updater";
@@ -278,6 +280,22 @@ export const settingsApi = {
 
   async s3SyncFetchRemoteInfo(): Promise<RemoteSnapshotInfo | { empty: true }> {
     return await invoke("s3_sync_fetch_remote_info");
+  },
+
+  // ===== Custom Sync Extra Paths API =====
+
+  async getSyncExtraPaths(): Promise<SyncExtraPathEntry[]> {
+    return await invoke("get_sync_extra_paths");
+  },
+
+  async setSyncExtraPaths(
+    paths: SyncExtraPathEntry[],
+  ): Promise<SyncExtraPathEntry[]> {
+    return await invoke("set_sync_extra_paths", { paths });
+  },
+
+  async getSyncExtraRoots(): Promise<SyncExtraRootInfo[]> {
+    return await invoke("get_sync_extra_roots");
   },
 
   async syncCurrentProvidersLive(): Promise<void> {

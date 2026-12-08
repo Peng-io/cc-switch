@@ -988,6 +988,40 @@
         "confirm": "確認上傳"
       }
     },
+    "syncExtraPaths": {
+      "title": "自訂同步路徑",
+      "description": "除資料庫與 Skills 外，額外隨雲端同步打包還原的應用目錄或檔案（extra.zip）",
+      "rootLabel": "應用根目錄",
+      "pathPlaceholder": "輸入相對路徑，例如 hooks、plugins、statusline.exe、hooks.json",
+      "add": "新增",
+      "resolvedRoot": "目前根目錄：{{dir}}",
+      "empty": "尚未設定自訂同步路徑。新增後，雲端同步上傳將額外打包為 extra.zip。",
+      "saved": "自訂同步路徑已儲存",
+      "saveFailed": "儲存自訂同步路徑失敗：{{error}}",
+      "toggleItem": "切換 {{path}} 的同步狀態",
+      "removeItem": "刪除 {{path}}",
+      "confirmUploadItem": "自訂路徑（已啟用 {{count}} 項，extra.zip）",
+      "hint": "路徑清單儲存在資料庫中並隨雲端同步下發至各裝置；僅支援相對路徑且自動略過符號連結。修改本機檔案後請手動點擊上傳（自動同步僅監聽資料庫變更），並避免加入 skills、快取、日誌或工作階段等大型目錄。",
+      "roots": {
+        "claude": "Claude Code",
+        "agyCli": "Antigravity CLI",
+        "agyConfig": "Antigravity 共享設定",
+        "codebuddy": "CodeBuddy",
+        "qoder": "Qoder CLI (國際版)"
+      },
+      "errors": {
+        "empty": "路徑不能為空",
+        "mustBeRelative": "僅允許輸入應用根目錄下的相對路徑（不能以 /、~ 或磁碟機代號開頭）",
+        "emptySegment": "路徑不能包含連續斜線",
+        "traversal": "路徑不能包含 '.' 或 '..'",
+        "trailingDotOrSpace": "路徑區段不能以空格或句點結尾",
+        "invalidChar": "路徑包含無效字元",
+        "reservedName": "路徑包含 Windows 保留名稱",
+        "duplicate": "該應用下已存在相同路徑",
+        "nested": "該應用下存在父子巢狀衝突的路徑",
+        "tooMany": "自訂同步路徑最多支援 {{max}} 筆"
+      }
+    },
     "autoReload": "資料已重新整理",
     "languageOptionChinese": "简体中文",
     "languageOptionTraditionalChinese": "繁體中文",

@@ -88,6 +88,7 @@ const { settingsApiMock } = vi.hoisted(() => ({
     s3SyncUpload: vi.fn(),
     s3SyncDownload: vi.fn(),
     s3SyncClearSettings: vi.fn(),
+    getSyncExtraPaths: vi.fn(),
   },
 }));
 
@@ -156,6 +157,8 @@ describe("WebdavSyncSection", () => {
     settingsApiMock.s3SyncDownload.mockReset();
     settingsApiMock.s3SyncClearSettings.mockReset();
     settingsApiMock.s3SyncClearSettings.mockResolvedValue({ success: true });
+    settingsApiMock.getSyncExtraPaths.mockReset();
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([]);
 
     settingsApiMock.webdavSyncSaveSettings.mockResolvedValue({ success: true });
     settingsApiMock.s3TestConnection.mockResolvedValue({
@@ -1042,5 +1045,25 @@ describe("WebdavSyncSection", () => {
       });
       expect(settingsApiMock.webdavSyncDownload).not.toHaveBeenCalled();
     });
+  });
+
+  it("lists custom extra paths in upload confirmation when enabled entries exist", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "hooks", enabled: true },
+      { root: "qoder", path: "statusline.exe", enabled: false },
+    ]);
+    renderSection(baseConfig);
+
+    await waitFor(() => {
+      expect(settingsApiMock.getSyncExtraPaths).toHaveBeenCalled();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.webdavSync.upload" }),
+    );
+
+    expect(
+      await screen.findByText("settings.syncExtraPaths.confirmUploadItem"),
+    ).toBeInTheDocument();
   });
 });

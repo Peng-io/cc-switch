@@ -612,6 +612,20 @@ export const handlers = [
     success(0),
   ),
   http.post(`${TAURI_ENDPOINT}/get_global_proxy_url`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/get_sync_extra_paths`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/set_sync_extra_paths`, async ({ request }) => {
+    const { paths } = await withJson<{ paths: unknown[] }>(request);
+    return success(paths ?? []);
+  }),
+  http.post(`${TAURI_ENDPOINT}/get_sync_extra_roots`, () =>
+    success([
+      { id: "claude", resolvedDir: "/home/user/.claude" },
+      { id: "agy_cli", resolvedDir: "/home/user/.gemini/antigravity-cli" },
+      { id: "agy_config", resolvedDir: "/home/user/.gemini/config" },
+      { id: "codebuddy", resolvedDir: "/home/user/.codebuddy" },
+      { id: "qoder", resolvedDir: "/home/user/.qoder" },
+    ]),
+  ),
   http.post(
     `${TAURI_ENDPOINT}/get_proxy_config_for_app`,
     async ({ request }) => {
