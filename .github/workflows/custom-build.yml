@@ -70,6 +70,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm typecheck
           pnpm test:unit tests/components/SyncExtraPathsSection.test.tsx tests/components/WebdavSyncSection.test.tsx tests/lib/registeredCommands.test.ts
           pnpm build:renderer
@@ -85,6 +86,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-no-updater.json'
           '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $overridePath -Encoding UTF8
           pnpm tauri build --bundles msi -c $overridePath
