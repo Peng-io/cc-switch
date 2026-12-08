@@ -153,4 +153,4 @@ jobs:
           gh release create $env:RELEASE_TAG $assets `
             --target $env:GITHUB_SHA `
             --title "CC Switch $env:RELEASE_TAG" `
-            --notes "Custom Windows x64 build with multi-app custom cloud sync paths (Claude Code, Antigravity CLI/Config, CodeBuddy, Qoder CLI Global)."
+            --notes "Custom Windows x64 build with custom cloud sync paths across all supported agent apps."
