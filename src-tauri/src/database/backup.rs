@@ -209,6 +209,22 @@ impl Database {
         Self::dump_sql(&snapshot, SYNC_SKIP_TABLES)
     }
 
+    /// Export sync SQL and read `sync_extra_paths` from the same point-in-time SQLite snapshot.
+    pub(crate) fn export_sql_and_extra_paths_for_sync(
+        &self,
+    ) -> Result<
+        (
+            String,
+            Vec<crate::services::sync_extra_paths::SyncExtraPathEntry>,
+        ),
+        AppError,
+    > {
+        let snapshot = self.snapshot_to_memory()?;
+        let extra_paths = Self::read_sync_extra_paths_from_conn(&snapshot)?;
+        let sql = Self::dump_sql(&snapshot, SYNC_SKIP_TABLES)?;
+        Ok((sql, extra_paths))
+    }
+
     /// 导出为 SQLite 兼容的 SQL 文本
     pub fn export_sql(&self, target_path: &Path) -> Result<(), AppError> {
         let dump = self.export_sql_string()?;

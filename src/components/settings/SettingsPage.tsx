@@ -18,6 +18,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -123,6 +124,15 @@ export function SettingsPage({
     loadMetadata: section === "about",
   });
   const { data: savedSettings } = useSettingsQuery();
+  const queryClient = useQueryClient();
+
+  const handleImportSuccess = useCallback(async () => {
+    await queryClient.invalidateQueries({
+      queryKey: ["syncExtraPaths"],
+      refetchType: "all",
+    });
+    await onImportSuccess?.();
+  }, [onImportSuccess, queryClient]);
 
   const {
     selectedFile,
@@ -135,7 +145,7 @@ export function SettingsPage({
     exportConfig,
     clearSelection,
     resetStatus,
-  } = useImportExport({ onImportSuccess });
+  } = useImportExport({ onImportSuccess: handleImportSuccess });
 
   const [showRestartPrompt, setShowRestartPrompt] = useState(false);
   const {

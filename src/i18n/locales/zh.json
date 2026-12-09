@@ -999,6 +999,7 @@
       "empty": "暂未配置自定义同步路径。添加后，云同步上传将额外打包为 extra.zip。",
       "emptyForRoot": "{{root}} 暂未配置自定义同步路径（其他应用共已配置 {{otherCount}} 项）。",
       "saved": "自定义同步路径已保存",
+      "loadFailed": "读取自定义同步路径失败：{{error}}",
       "saveFailed": "保存自定义同步路径失败：{{error}}",
       "toggleItem": "切换 {{path}} 的同步状态",
       "removeItem": "删除 {{path}}",

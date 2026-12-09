@@ -94,6 +94,8 @@ jobs:
       - name: Package Windows assets
         id: package
         shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
@@ -101,8 +103,8 @@ jobs:
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.release_tag }}')) {
-            '${{ inputs.release_tag }}'.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+            $env:INPUT_RELEASE_TAG.Trim()
           } else {
             "custom-$shortSha"
           }

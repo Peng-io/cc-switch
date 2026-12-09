@@ -148,6 +148,9 @@ vi.mock("@/components/settings/AboutSection", () => ({
 vi.mock("@/components/settings/WebdavSyncSection", () => ({
   WebdavSyncSection: () => <div>webdav-sync-section</div>,
 }));
+vi.mock("@/components/settings/SyncExtraPathsSection", () => ({
+  SyncExtraPathsSection: () => <div>sync-extra-paths-section</div>,
+}));
 vi.mock("@/components/settings/BackupListSection", () => ({
   BackupListSection: () => <div>backup-list-section</div>,
 }));

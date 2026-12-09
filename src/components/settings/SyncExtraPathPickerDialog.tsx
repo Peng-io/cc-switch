@@ -73,17 +73,47 @@ export function SyncExtraPathPickerDialog({
   onConfirm,
 }: SyncExtraPathPickerDialogProps) {
   const { t } = useTranslation();
-  const [currentDir, setCurrentDir] = useState("");
-  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pickerState, setPickerState] = useState<{
+    root: SyncExtraRoot;
+    currentDir: string;
+    selectedPaths: string[];
+    submitError: string | null;
+  }>({
+    root,
+    currentDir: "",
+    selectedPaths: [],
+    submitError: null,
+  });
+
+  // 关闭态或切换根目录后的首帧立即派生干净状态，避免闪现旧路径并触发针对旧子目录的误请求。
+  const isStateAligned = open && pickerState.root === root;
+  const currentDir = isStateAligned ? pickerState.currentDir : "";
+  const selectedPaths = isStateAligned ? pickerState.selectedPaths : [];
+  const submitError = isStateAligned ? pickerState.submitError : null;
 
   useEffect(() => {
-    if (open) {
-      setCurrentDir("");
-      setSelectedPaths([]);
-      setSubmitError(null);
+    if (!open || pickerState.root !== root) {
+      setPickerState({
+        root,
+        currentDir: "",
+        selectedPaths: [],
+        submitError: null,
+      });
     }
-  }, [open, root]);
+  }, [open, root, pickerState.root]);
+
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && isSaving) return;
+    if (!nextOpen) {
+      setPickerState({
+        root,
+        currentDir: "",
+        selectedPaths: [],
+        submitError: null,
+      });
+    }
+    onOpenChange(nextOpen);
+  };
 
   const {
     data: browseResult,
@@ -120,8 +150,12 @@ export function SyncExtraPathPickerDialog({
   );
 
   const handleNavigate = (nextDir: string) => {
-    setCurrentDir(nextDir);
-    setSubmitError(null);
+    setPickerState((prev) => ({
+      root,
+      currentDir: nextDir,
+      selectedPaths: prev.root === root ? prev.selectedPaths : [],
+      submitError: null,
+    }));
   };
 
   const handleGoUp = () => {
@@ -137,10 +171,14 @@ export function SyncExtraPathPickerDialog({
     );
 
     if (alreadySelected) {
-      setSelectedPaths((prev) =>
-        prev.filter((item) => item.toLowerCase() !== lower),
-      );
-      setSubmitError(null);
+      setPickerState((prev) => ({
+        root,
+        currentDir: prev.root === root ? prev.currentDir : "",
+        selectedPaths: (prev.root === root ? prev.selectedPaths : []).filter(
+          (item) => item.toLowerCase() !== lower,
+        ),
+        submitError: null,
+      }));
       return;
     }
 
@@ -149,24 +187,49 @@ export function SyncExtraPathPickerDialog({
       (item) => !isParentOf(lower, item.toLowerCase()),
     );
     if (kept.length + 1 > remainingCapacity) {
-      setSubmitError(
-        t("settings.syncExtraPaths.errors.tooMany", { max: maxPaths }),
-      );
+      setPickerState((prev) => ({
+        root,
+        currentDir: prev.root === root ? prev.currentDir : "",
+        selectedPaths: prev.root === root ? prev.selectedPaths : [],
+        submitError: t("settings.syncExtraPaths.errors.tooMany", {
+          max: maxPaths,
+        }),
+      }));
       return;
     }
 
-    setSelectedPaths([...kept, relativePath]);
-    setSubmitError(null);
+    setPickerState((prev) => ({
+      root,
+      currentDir: prev.root === root ? prev.currentDir : "",
+      selectedPaths: [...kept, relativePath],
+      submitError: null,
+    }));
   };
 
   const handleConfirm = async () => {
     if (selectedPaths.length === 0 || isSaving) return;
-    setSubmitError(null);
+    setPickerState((prev) => ({
+      root,
+      currentDir: prev.root === root ? prev.currentDir : "",
+      selectedPaths: prev.root === root ? prev.selectedPaths : [],
+      submitError: null,
+    }));
     try {
       await onConfirm(selectedPaths);
+      setPickerState({
+        root,
+        currentDir: "",
+        selectedPaths: [],
+        submitError: null,
+      });
       onOpenChange(false);
     } catch (error) {
-      setSubmitError((error as Error)?.message ?? String(error));
+      setPickerState((prev) => ({
+        root,
+        currentDir: prev.root === root ? prev.currentDir : "",
+        selectedPaths: prev.root === root ? prev.selectedPaths : [],
+        submitError: (error as Error)?.message ?? String(error),
+      }));
     }
   };
 
@@ -257,7 +320,7 @@ export function SyncExtraPathPickerDialog({
   const displayRootDir = browseResult?.resolvedRootDir || resolvedRootDir || "";
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogContent
         zIndex="alert"
         className="max-w-xl max-h-[82vh] overflow-hidden"
@@ -541,8 +604,12 @@ export function SyncExtraPathPickerDialog({
                 size="sm"
                 className="h-6 px-2 text-xs"
                 onClick={() => {
-                  setSelectedPaths([]);
-                  setSubmitError(null);
+                  setPickerState((prev) => ({
+                    root,
+                    currentDir: prev.root === root ? prev.currentDir : "",
+                    selectedPaths: [],
+                    submitError: null,
+                  }));
                 }}
                 disabled={isSaving}
               >
@@ -555,7 +622,7 @@ export function SyncExtraPathPickerDialog({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => onOpenChange(false)}
+              onClick={() => handleDialogOpenChange(false)}
               disabled={isSaving}
             >
               {t("common.cancel")}

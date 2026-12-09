@@ -219,6 +219,7 @@ describe("SyncExtraPathsSection", () => {
       >;
       expect(syncExtra.browse).toBeTruthy();
       expect(syncExtra.emptyForRoot).toBeTruthy();
+      expect(syncExtra.loadFailed).toBeTruthy();
 
       const rootLabels = syncExtra.roots as Record<string, string>;
       for (const root of SYNC_EXTRA_ROOTS) {
@@ -669,5 +670,117 @@ describe("SyncExtraPathsSection", () => {
     expect(
       await screen.findByText("settings.syncExtraPaths.picker.rootNotFound"),
     ).toBeInTheDocument();
+  });
+
+  it("disables mutations and displays retry alert when loading paths fails", async () => {
+    settingsApiMock.getSyncExtraPaths
+      .mockRejectedValueOnce(new Error("db locked"))
+      .mockResolvedValueOnce([
+        { root: "claude", path: "hooks", enabled: true },
+      ]);
+
+    renderSection();
+
+    expect(
+      await screen.findByText("settings.syncExtraPaths.loadFailed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText("settings.syncExtraPaths.pathPlaceholder"),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.add" }),
+    ).toBeDisabled();
+    expect(settingsApiMock.setSyncExtraPaths).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "common.retry" }));
+
+    expect(await screen.findByText("hooks")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.add" }),
+    ).not.toBeDisabled();
+  });
+
+  it("resets picker state and does not fetch stale subdir after switching root", async () => {
+    settingsApiMock.listSyncExtraRootEntries.mockImplementation(
+      async (root: string, subdir?: string): Promise<SyncExtraBrowseResult> => {
+        if (root === "claude" && subdir === "hooks") {
+          return {
+            root: "claude",
+            resolvedRootDir: "/home/user/.claude",
+            currentDir: "hooks",
+            exists: true,
+            truncated: false,
+            entries: [
+              {
+                name: "guard.sh",
+                relativePath: "hooks/guard.sh",
+                kind: "file",
+                sizeBytes: 64,
+                selectable: true,
+              },
+            ],
+          };
+        }
+        return {
+          root: root as SyncExtraBrowseResult["root"],
+          resolvedRootDir: `/home/user/.${root}`,
+          currentDir: subdir ?? "",
+          exists: true,
+          truncated: false,
+          entries: [
+            {
+              name: "hooks",
+              relativePath: "hooks",
+              kind: "dir",
+              sizeBytes: null,
+              selectable: true,
+            },
+          ],
+        };
+      },
+    );
+
+    renderSection();
+    await screen.findByText(
+      "settings.syncExtraPaths.resolvedRoot:/home/user/.claude",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "hooks" }));
+    expect(await screen.findByText("guard.sh")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:guard.sh",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "common.cancel" }));
+
+    const select = screen.getByTestId(
+      "sync-extra-root-select",
+    ) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "codex" } });
+
+    settingsApiMock.listSyncExtraRootEntries.mockClear();
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "hooks" }),
+    ).toBeInTheDocument();
+    expect(settingsApiMock.listSyncExtraRootEntries).toHaveBeenCalledWith(
+      "codex",
+      undefined,
+    );
+    expect(settingsApiMock.listSyncExtraRootEntries).not.toHaveBeenCalledWith(
+      "codex",
+      "hooks",
+    );
+    expect(screen.queryByText("hooks/guard.sh")).not.toBeInTheDocument();
   });
 });

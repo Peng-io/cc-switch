@@ -341,9 +341,18 @@ fn list_sync_extra_root_entries_with_root(
     let root_dir = resolve_root(root).map_err(|err| resolve_root_dir_error(root, err))?;
     let resolved_root_dir = root_dir.to_string_lossy().into_owned();
 
-    let current_dir = match subdir.map(str::trim) {
+    let current_dir = match subdir {
         None | Some("") => String::new(),
-        Some(raw) => normalize_and_validate_relative_path(raw)?,
+        Some(raw) => {
+            if raw.trim() != raw {
+                return Err(localized(
+                    "sync.extra_paths.invalid_browse_dir",
+                    format!("不支持浏览首尾含空白字符的目录: {raw}"),
+                    format!("Cannot browse directory with leading or trailing whitespace: {raw}"),
+                ));
+            }
+            normalize_and_validate_relative_path(raw)?
+        }
     };
 
     // 根目录本身允许是符号链接（例如把整个配置目录软链到其他磁盘），因此用 fs::metadata。
@@ -489,7 +498,13 @@ fn list_sync_extra_root_entries_with_root(
             };
 
         if selectable {
-            if normalize_and_validate_relative_path(&relative_path).is_err() {
+            let preserves_exact_path = !name.contains('/')
+                && !name.contains('\\')
+                && normalize_and_validate_relative_path(&relative_path)
+                    .ok()
+                    .as_deref()
+                    == Some(relative_path.as_str());
+            if !preserves_exact_path {
                 selectable = false;
                 disabled_reason = Some(SyncExtraBrowseDisabledReason::InvalidName);
             } else if check_ssot_overlap
@@ -1035,6 +1050,13 @@ fn zip_extra_dir_recursive(
             );
             continue;
         };
+        if !is_safe_archive_segment(name_str) {
+            log::warn!(
+                "[Sync] Skipping entry with unsupported filename in extra sync path: {}",
+                path.display()
+            );
+            continue;
+        }
         let entry_archive_path = format!("{archive_prefix}/{name_str}");
 
         if file_type.is_dir() {
@@ -1304,6 +1326,16 @@ fn validate_archive_entry_path(path: &Path) -> Result<(), AppError> {
         match comp {
             Component::Normal(seg) => {
                 let seg_str = seg.to_string_lossy();
+                if seg_str.chars().any(char::is_control) {
+                    return Err(localized(
+                        "sync.extra_paths.control_char",
+                        format!("自定义同步路径包含非法控制字符: {}", path.display()),
+                        format!(
+                            "Custom sync path contains control characters: {}",
+                            path.display()
+                        ),
+                    ));
+                }
                 validate_path_segment(&seg_str, &path.to_string_lossy())?;
                 has_rel = true;
             }
@@ -1369,11 +1401,6 @@ impl ExtraPathsBackup {
         for item in self.targets.drain(..).rev() {
             if let Err(err) = rollback_single_target(&item) {
                 errors.push(err.to_string());
-            } else if let Err(err) = fs::remove_dir_all(&item.transaction_dir) {
-                log::warn!(
-                    "[Sync] Extra paths rollback cleanup failed at {}: {err}",
-                    item.transaction_dir.display()
-                );
             }
         }
 
@@ -1389,6 +1416,12 @@ impl ExtraPathsBackup {
                 ),
             ))
         }
+    }
+}
+
+fn remove_empty_created_parents(created_parents: &[PathBuf]) {
+    for dir in created_parents.iter().rev() {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -1424,10 +1457,18 @@ fn rollback_single_target(item: &AppliedTargetBackup) -> Result<(), AppError> {
                 ),
             ));
         }
-    } else {
-        for dir in item.created_parents.iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
+    }
+
+    // 必须先删除位于父目录内的 transaction_dir，再清理新建的空父目录，否则 remove_dir 必报非空。
+    if let Err(err) = fs::remove_dir_all(&item.transaction_dir) {
+        log::warn!(
+            "[Sync] Extra paths rollback cleanup failed at {}: {err}",
+            item.transaction_dir.display()
+        );
+    }
+
+    if !item.had_live {
+        remove_empty_created_parents(&item.created_parents);
     }
 
     Ok(())
@@ -1631,12 +1672,11 @@ fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBa
                     ),
                 ));
             }
-        } else {
-            for dir in created_parents.iter().rev() {
-                let _ = fs::remove_dir(dir);
-            }
         }
         let _ = fs::remove_dir_all(&transaction_dir);
+        if !had_live {
+            remove_empty_created_parents(&created_parents);
+        }
         return Err(install_err);
     }
 
@@ -1803,7 +1843,14 @@ fn mark_visited_dir(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<bool,
     Ok(visited.insert(canonical))
 }
 
-#[cfg(any(unix, test))]
+fn is_safe_archive_segment(segment: &str) -> bool {
+    !segment.chars().any(char::is_control)
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && validate_path_segment(segment, segment).is_ok()
+}
+
+#[cfg(unix)]
 fn sanitize_regular_file_unix_mode(raw_mode: u32) -> u32 {
     let perms = raw_mode & 0o777;
     if perms == 0 {
@@ -2264,9 +2311,13 @@ mod tests {
             b"OLD-BIN"
         );
         assert!(!dst_dir(SyncExtraRoot::Claude).join("plugins").exists());
+        assert!(!dst_dir(SyncExtraRoot::Claude).exists());
         assert!(!dst_dir(SyncExtraRoot::Codex).join("rules").exists());
+        assert!(!dst_dir(SyncExtraRoot::Codex).exists());
         assert!(!dst_dir(SyncExtraRoot::Qoder).join("rules").exists());
+        assert!(!dst_dir(SyncExtraRoot::Qoder).exists());
         assert!(!dst_dir(SyncExtraRoot::QoderCn).join("rules").exists());
+        assert!(!dst_dir(SyncExtraRoot::QoderCn).exists());
         assert_eq!(
             fs::read_to_string(dst_dir(SyncExtraRoot::AgyCli).join("local-only.txt")).unwrap(),
             "keep me"
@@ -2425,6 +2476,8 @@ mod tests {
         fs::write(root_dir.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
         fs::write(root_dir.join("Zed.json"), "{}").unwrap();
         fs::write(root_dir.join("alpha.txt"), "12345").unwrap();
+        fs::write(root_dir.join(" leading-space.txt"), "x").unwrap();
+        fs::create_dir_all(root_dir.join(" leading-dir")).unwrap();
 
         let root_listing = list_sync_extra_root_entries_with_root(
             SyncExtraRoot::Claude,
@@ -2445,25 +2498,38 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                " leading-dir",
                 ".claude-plugin",
                 "hooks",
                 "skills",
+                " leading-space.txt",
                 ".mcp.json",
                 "alpha.txt",
                 "Zed.json"
             ]
         );
-        assert_eq!(root_listing.entries[0].kind, SyncExtraBrowseEntryKind::Dir);
-        assert!(root_listing.entries[0].selectable);
-        assert_eq!(root_listing.entries[2].name, "skills");
-        assert!(!root_listing.entries[2].selectable);
+        assert!(!root_listing.entries[0].selectable);
         assert_eq!(
-            root_listing.entries[2].disabled_reason,
+            root_listing.entries[0].disabled_reason,
+            Some(SyncExtraBrowseDisabledReason::InvalidName)
+        );
+        assert_eq!(root_listing.entries[1].kind, SyncExtraBrowseEntryKind::Dir);
+        assert!(root_listing.entries[1].selectable);
+        assert_eq!(root_listing.entries[3].name, "skills");
+        assert!(!root_listing.entries[3].selectable);
+        assert_eq!(
+            root_listing.entries[3].disabled_reason,
             Some(SyncExtraBrowseDisabledReason::SkillsSsot)
         );
-        assert_eq!(root_listing.entries[4].name, "alpha.txt");
-        assert_eq!(root_listing.entries[4].kind, SyncExtraBrowseEntryKind::File);
-        assert_eq!(root_listing.entries[4].size_bytes, Some(5));
+        assert_eq!(root_listing.entries[4].name, " leading-space.txt");
+        assert!(!root_listing.entries[4].selectable);
+        assert_eq!(
+            root_listing.entries[4].disabled_reason,
+            Some(SyncExtraBrowseDisabledReason::InvalidName)
+        );
+        assert_eq!(root_listing.entries[6].name, "alpha.txt");
+        assert_eq!(root_listing.entries[6].kind, SyncExtraBrowseEntryKind::File);
+        assert_eq!(root_listing.entries[6].size_bytes, Some(5));
 
         let sub_listing = list_sync_extra_root_entries_with_root(
             SyncExtraRoot::Claude,
@@ -2505,8 +2571,15 @@ mod tests {
         .unwrap();
         assert!(!missing_sub.exists);
 
-        // 拒绝越界路径与将文件当作子目录浏览
-        for bad_sub in ["../outside", "/etc", "C:/Windows", "alpha.txt"] {
+        // 拒绝越界路径、含首尾空白的目录名与将文件当作子目录浏览
+        for bad_sub in [
+            "../outside",
+            "/etc",
+            "C:/Windows",
+            "alpha.txt",
+            " leading-dir",
+            "hooks ",
+        ] {
             assert!(
                 list_sync_extra_root_entries_with_root(
                     SyncExtraRoot::Claude,
@@ -2576,5 +2649,55 @@ mod tests {
         assert!(result.exists);
         assert!(result.truncated);
         assert_eq!(result.entries.len(), MAX_BROWSE_ENTRIES);
+    }
+
+    #[test]
+    fn zip_archive_segment_guard_blocks_unportable_nested_names() {
+        assert!(is_safe_archive_segment(".mcp.json"));
+        assert!(is_safe_archive_segment("guard.sh"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "aux.js",
+            "CON.txt",
+            "nul",
+            "2026-04-01T12:00:00.json",
+            "trailing.",
+            "trailing ",
+            "a\\b",
+            "bad\x07name",
+        ] {
+            assert!(
+                !is_safe_archive_segment(bad),
+                "expected archive segment rejection for {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let tmp = tempdir().unwrap();
+            let root_dir = tmp.path().join("claude");
+            fs::create_dir_all(root_dir.join("plugins")).unwrap();
+            fs::write(root_dir.join("plugins/good.json"), "{}").unwrap();
+            fs::write(root_dir.join("plugins/aux.js"), "bad").unwrap();
+            fs::write(root_dir.join("plugins/2026-04-01T12:00:00.json"), "bad").unwrap();
+
+            let zip_path = tmp.path().join(REMOTE_EXTRA_ZIP);
+            let entries = vec![entry(SyncExtraRoot::Claude, "plugins", true)];
+            assert!(zip_extra_paths_with_roots(
+                &entries,
+                &zip_path,
+                |_| Ok(root_dir.clone()),
+                None,
+            )
+            .unwrap());
+
+            let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+            let extracted_plugins = staged.entry_source(SyncExtraRoot::Claude, "plugins");
+            assert!(extracted_plugins.join("good.json").exists());
+            assert!(!extracted_plugins.join("aux.js").exists());
+            assert!(!extracted_plugins.join("2026-04-01T12:00:00.json").exists());
+        }
     }
 }

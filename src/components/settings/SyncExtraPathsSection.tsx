@@ -1,7 +1,14 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { FolderOpen, FolderPlus, Info, Loader2, Trash2 } from "lucide-react";
+import {
+  AlertCircle,
+  FolderOpen,
+  FolderPlus,
+  Info,
+  Loader2,
+  Trash2,
+} from "lucide-react";
 import { toast } from "@/lib/toast";
 import { settingsApi, type AppId } from "@/lib/api";
 import { AppGlyph, type AppGlyphBadge } from "@/components/shell/AppGlyph";
@@ -272,7 +279,13 @@ export function SyncExtraPathsSection() {
   const [inputError, setInputError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const { data: paths = [], isLoading } = useQuery({
+  const {
+    data: paths = [],
+    isLoading,
+    isError,
+    error: loadError,
+    refetch,
+  } = useQuery({
     queryKey: ["syncExtraPaths"],
     queryFn: () => settingsApi.getSyncExtraPaths(),
   });
@@ -331,7 +344,10 @@ export function SyncExtraPathsSection() {
     },
   });
 
+  const canMutate = !isLoading && !isError && !saveMutation.isPending;
+
   const handleAdd = async () => {
+    if (!canMutate) return;
     const validation = validateNewEntry(selectedRoot, inputPath, paths);
     if (validation.errorKey || !validation.normalized) {
       setInputError(
@@ -357,6 +373,13 @@ export function SyncExtraPathsSection() {
   };
 
   const handleAddBatch = async (relativePaths: string[]) => {
+    if (isLoading || isError) {
+      throw new Error(
+        t("settings.syncExtraPaths.loadFailed", {
+          error: (loadError as Error)?.message ?? String(loadError ?? ""),
+        }),
+      );
+    }
     const next: SyncExtraPathEntry[] = [...paths];
     for (const rawPath of relativePaths) {
       const validation = validateNewEntry(selectedRoot, rawPath, next);
@@ -379,6 +402,7 @@ export function SyncExtraPathsSection() {
   };
 
   const handleToggle = async (target: SyncExtraPathEntry, enabled: boolean) => {
+    if (!canMutate) return;
     const next = paths.map((entry) =>
       entry.root === target.root && entry.path === target.path
         ? { ...entry, enabled }
@@ -392,6 +416,7 @@ export function SyncExtraPathsSection() {
   };
 
   const handleRemove = async (target: SyncExtraPathEntry) => {
+    if (!canMutate) return;
     const next = paths.filter(
       (entry) => !(entry.root === target.root && entry.path === target.path),
     );
@@ -423,7 +448,7 @@ export function SyncExtraPathsSection() {
               disabled={saveMutation.isPending}
             >
               <SelectTrigger
-                className="text-xs gap-1.5 [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1 [&>span]:items-center [&>svg]:shrink-0"
+                className="text-xs gap-1.5 [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1 [&>span]:items-center [&>span]:overflow-visible [&>svg]:shrink-0"
                 aria-label={t("settings.syncExtraPaths.rootLabel")}
               >
                 <SelectValue />
@@ -480,14 +505,17 @@ export function SyncExtraPathsSection() {
               if (inputError) setInputError(null);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !saveMutation.isPending) {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+                return;
+              }
+              if (e.key === "Enter" && canMutate) {
                 e.preventDefault();
                 void handleAdd();
               }
             }}
             placeholder={t("settings.syncExtraPaths.pathPlaceholder")}
             className="text-xs flex-1 font-mono"
-            disabled={saveMutation.isPending}
+            disabled={!canMutate}
           />
           <Button
             type="button"
@@ -497,7 +525,7 @@ export function SyncExtraPathsSection() {
               setInputError(null);
               setPickerOpen(true);
             }}
-            disabled={saveMutation.isPending || selectedResolvedDir === ""}
+            disabled={!canMutate || selectedResolvedDir === ""}
             className="shrink-0"
           >
             <FolderOpen className="h-3.5 w-3.5 mr-1.5" />
@@ -508,7 +536,7 @@ export function SyncExtraPathsSection() {
             variant="outline"
             size="sm"
             onClick={() => void handleAdd()}
-            disabled={saveMutation.isPending}
+            disabled={!canMutate}
             className="shrink-0"
           >
             {saveMutation.isPending ? (
@@ -538,6 +566,28 @@ export function SyncExtraPathsSection() {
       {isLoading ? (
         <div className="flex items-center justify-center py-4">
           <Loader2 className="h-4 w-4 animate-spin text-fg-2" />
+        </div>
+      ) : isError ? (
+        <div
+          role="alert"
+          className="flex flex-col items-center justify-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-5 text-center text-xs text-destructive"
+        >
+          <div className="flex items-center gap-1.5">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              {t("settings.syncExtraPaths.loadFailed", {
+                error: (loadError as Error)?.message ?? String(loadError),
+              })}
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void refetch()}
+          >
+            {t("common.retry")}
+          </Button>
         </div>
       ) : visiblePaths.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-fg-2">
@@ -579,7 +629,7 @@ export function SyncExtraPathsSection() {
                     onCheckedChange={(checked) =>
                       void handleToggle(item, checked)
                     }
-                    disabled={saveMutation.isPending}
+                    disabled={!canMutate}
                     aria-label={t("settings.syncExtraPaths.toggleItem", {
                       path: item.path,
                     })}
@@ -590,7 +640,7 @@ export function SyncExtraPathsSection() {
                     size="icon"
                     className="h-7 w-7 text-fg-2 hover:text-destructive"
                     onClick={() => void handleRemove(item)}
-                    disabled={saveMutation.isPending}
+                    disabled={!canMutate}
                     aria-label={t("settings.syncExtraPaths.removeItem", {
                       path: item.path,
                     })}

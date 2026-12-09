@@ -395,8 +395,8 @@ pub(crate) fn build_local_snapshot(
     // time. Skill writers take the matching write guard around both mutations.
     let _skill_state_guard = skill_state_read_guard();
 
-    // Export database to SQL string
-    let sql_string = db.export_sql_string_for_sync()?;
+    // Export database and custom sync paths from the same point-in-time snapshot
+    let (sql_string, raw_extra_paths) = db.export_sql_and_extra_paths_for_sync()?;
     let db_sql = sql_string.into_bytes();
 
     // Pack skills into deterministic ZIP
@@ -413,7 +413,7 @@ pub(crate) fn build_local_snapshot(
     let skills_zip = fs::read(&skills_zip_path).map_err(|e| AppError::io(&skills_zip_path, e))?;
 
     // Pack enabled custom sync paths into optional deterministic extra.zip
-    let extra_paths = normalize_and_validate_extra_paths(db.get_sync_extra_paths()?)?;
+    let extra_paths = normalize_and_validate_extra_paths(raw_extra_paths)?;
     let extra_zip = if extra_paths.iter().any(|entry| entry.enabled) {
         let extra_zip_path = tmp.path().join(REMOTE_EXTRA_ZIP);
         if zip_extra_paths(&extra_paths, &extra_zip_path)? {

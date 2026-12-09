@@ -999,6 +999,7 @@
       "empty": "No custom sync paths configured. Enabled entries are packed into extra.zip on cloud upload.",
       "emptyForRoot": "No custom sync paths configured for {{root}} ({{otherCount}} configured in other apps).",
       "saved": "Custom sync paths saved",
+      "loadFailed": "Failed to load custom sync paths: {{error}}",
       "saveFailed": "Failed to save custom sync paths: {{error}}",
       "toggleItem": "Toggle sync for {{path}}",
       "removeItem": "Remove {{path}}",
