@@ -29,6 +29,12 @@ pub(crate) const EXTRA_ARCHIVE_PREFIX: &str = "_extra";
 /// 与 `skills.zip` 保持一致的归档条目数上限。
 const MAX_EXTRA_ARCHIVE_ENTRIES: usize = 30_000;
 
+/// 浏览单个目录时返回给前端的最大条目数，防止超大目录卡顿。
+const MAX_BROWSE_ENTRIES: usize = 500;
+
+/// 浏览单个目录时从文件系统读取的条目上限（留足排序余量同时限制内存）。
+const MAX_BROWSE_SCAN_ENTRIES: usize = 2_000;
+
 /// Windows 设备保留名（不区分大小写，且忽略扩展名）。
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -269,6 +275,266 @@ pub fn list_sync_extra_roots() -> Vec<SyncExtraRootInfo> {
             }
         })
         .collect()
+}
+
+/// 浏览自定义同步根目录时的条目类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncExtraBrowseEntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+/// 浏览自定义同步根目录时条目不可勾选的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncExtraBrowseDisabledReason {
+    Symlink,
+    InvalidName,
+    SkillsSsot,
+}
+
+/// 浏览自定义同步根目录单层内容时的单条目录项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncExtraBrowseEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub kind: SyncExtraBrowseEntryKind,
+    pub size_bytes: Option<u64>,
+    pub selectable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<SyncExtraBrowseDisabledReason>,
+}
+
+/// 浏览自定义同步根目录单层内容的返回结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncExtraBrowseResult {
+    pub root: SyncExtraRoot,
+    pub resolved_root_dir: String,
+    pub current_dir: String,
+    pub exists: bool,
+    pub truncated: bool,
+    pub entries: Vec<SyncExtraBrowseEntry>,
+}
+
+/// 按需浏览指定自定义同步根目录（或其子目录）的单层文件与文件夹。
+///
+/// 严格限制在所选根目录内，不跟随目录内符号链接，并标注不可同步项（符号链接、
+/// 不合法文件名、Skills SSOT 目录）以便前端禁用勾选。
+pub fn list_sync_extra_root_entries(
+    root: SyncExtraRoot,
+    subdir: Option<&str>,
+) -> Result<SyncExtraBrowseResult, AppError> {
+    let ssot_dir = SkillService::get_ssot_dir().ok();
+    list_sync_extra_root_entries_with_root(root, subdir, |r| r.resolve_dir(), ssot_dir.as_deref())
+}
+
+fn list_sync_extra_root_entries_with_root(
+    root: SyncExtraRoot,
+    subdir: Option<&str>,
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    skills_ssot_dir: Option<&Path>,
+) -> Result<SyncExtraBrowseResult, AppError> {
+    let root_dir = resolve_root(root).map_err(|err| resolve_root_dir_error(root, err))?;
+    let resolved_root_dir = root_dir.to_string_lossy().into_owned();
+
+    let current_dir = match subdir.map(str::trim) {
+        None | Some("") => String::new(),
+        Some(raw) => normalize_and_validate_relative_path(raw)?,
+    };
+
+    // 根目录本身允许是符号链接（例如把整个配置目录软链到其他磁盘），因此用 fs::metadata。
+    let root_meta = match fs::metadata(&root_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SyncExtraBrowseResult {
+                root,
+                resolved_root_dir,
+                current_dir,
+                exists: false,
+                truncated: false,
+                entries: Vec::new(),
+            });
+        }
+        Err(err) => return Err(AppError::io(&root_dir, err)),
+    };
+    if !root_meta.is_dir() {
+        return Err(localized(
+            "sync.extra_paths.not_a_directory",
+            format!("目标路径不是目录: {}", root_dir.display()),
+            format!("Target path is not a directory: {}", root_dir.display()),
+        ));
+    }
+
+    let target_dir = if current_dir.is_empty() {
+        root_dir.clone()
+    } else {
+        if has_symlink_in_relative_chain(&root_dir, &current_dir) {
+            return Err(localized(
+                "sync.extra_paths.browse_symlink_blocked",
+                format!(
+                    "无法浏览包含符号链接的目录: {} / {current_dir}",
+                    root.as_str()
+                ),
+                format!(
+                    "Cannot browse through a symlinked directory: {} / {current_dir}",
+                    root.as_str()
+                ),
+            ));
+        }
+        let target = join_relative_path(&root_dir, &current_dir);
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SyncExtraBrowseResult {
+                    root,
+                    resolved_root_dir,
+                    current_dir,
+                    exists: false,
+                    truncated: false,
+                    entries: Vec::new(),
+                });
+            }
+            Err(err) => return Err(AppError::io(&target, err)),
+        };
+        if !meta.is_dir() {
+            return Err(localized(
+                "sync.extra_paths.not_a_directory",
+                format!("目标路径不是目录: {} / {current_dir}", root.as_str()),
+                format!(
+                    "Target path is not a directory: {} / {current_dir}",
+                    root.as_str()
+                ),
+            ));
+        }
+        target
+    };
+
+    let canonical_root = canonical_or_normalized_path(&root_dir);
+    let canonical_target = canonical_or_normalized_path(&target_dir);
+    if !path_is_within_root(&canonical_target, &canonical_root) {
+        return Err(localized(
+            "sync.extra_paths.browse_escape_root",
+            format!("目录超出所选根目录范围: {} / {current_dir}", root.as_str()),
+            format!(
+                "Directory escapes the selected root: {} / {current_dir}",
+                root.as_str()
+            ),
+        ));
+    }
+
+    let canonical_ssot = skills_ssot_dir.map(canonical_or_normalized_path);
+    let check_ssot_overlap = canonical_ssot
+        .as_deref()
+        .is_some_and(|ssot| paths_overlap(&canonical_target, ssot));
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+
+    for dir_entry in fs::read_dir(&target_dir).map_err(|e| AppError::io(&target_dir, e))? {
+        if scanned >= MAX_BROWSE_SCAN_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let dir_entry = match dir_entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                log::warn!(
+                    "[Sync] Skipping unreadable entry while browsing {}: {err}",
+                    target_dir.display()
+                );
+                continue;
+            }
+        };
+        let file_name = dir_entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let entry_path = dir_entry.path();
+        let meta = match fs::symlink_metadata(&entry_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                log::warn!(
+                    "[Sync] Skipping entry metadata error while browsing {}: {err}",
+                    entry_path.display()
+                );
+                continue;
+            }
+        };
+
+        let relative_path = if current_dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{current_dir}/{name}")
+        };
+
+        let (kind, size_bytes, mut selectable, mut disabled_reason) =
+            if meta.file_type().is_symlink() {
+                (
+                    SyncExtraBrowseEntryKind::Symlink,
+                    None,
+                    false,
+                    Some(SyncExtraBrowseDisabledReason::Symlink),
+                )
+            } else if meta.is_dir() {
+                (SyncExtraBrowseEntryKind::Dir, None, true, None)
+            } else if meta.is_file() {
+                (SyncExtraBrowseEntryKind::File, Some(meta.len()), true, None)
+            } else {
+                continue;
+            };
+
+        if selectable {
+            if normalize_and_validate_relative_path(&relative_path).is_err() {
+                selectable = false;
+                disabled_reason = Some(SyncExtraBrowseDisabledReason::InvalidName);
+            } else if check_ssot_overlap
+                && canonical_ssot
+                    .as_deref()
+                    .is_some_and(|ssot| paths_overlap(&canonical_target.join(name), ssot))
+            {
+                selectable = false;
+                disabled_reason = Some(SyncExtraBrowseDisabledReason::SkillsSsot);
+            }
+        }
+
+        scanned += 1;
+        entries.push(SyncExtraBrowseEntry {
+            name: name.to_string(),
+            relative_path,
+            kind,
+            size_bytes,
+            selectable,
+            disabled_reason,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        let a_rank = !matches!(a.kind, SyncExtraBrowseEntryKind::Dir);
+        let b_rank = !matches!(b.kind, SyncExtraBrowseEntryKind::Dir);
+        a_rank
+            .cmp(&b_rank)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    if entries.len() > MAX_BROWSE_ENTRIES {
+        entries.truncate(MAX_BROWSE_ENTRIES);
+        truncated = true;
+    }
+
+    Ok(SyncExtraBrowseResult {
+        root,
+        resolved_root_dir,
+        current_dir,
+        exists: true,
+        truncated,
+        entries,
+    })
 }
 
 /// 规范化并校验单条相对路径。
@@ -2145,5 +2411,170 @@ mod tests {
         let cleared = db.set_sync_extra_paths(Vec::new()).unwrap();
         assert!(cleared.is_empty());
         assert!(db.get_sync_extra_paths().unwrap().is_empty());
+    }
+
+    #[test]
+    fn browse_root_lists_sorted_entries_and_blocks_unsafe_subpaths() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path().join("claude");
+        let ssot_dir = root_dir.join("skills");
+        fs::create_dir_all(root_dir.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(root_dir.join("hooks/sub")).unwrap();
+        fs::create_dir_all(&ssot_dir).unwrap();
+        fs::write(root_dir.join("hooks/guard.sh"), "echo ok").unwrap();
+        fs::write(root_dir.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(root_dir.join("Zed.json"), "{}").unwrap();
+        fs::write(root_dir.join("alpha.txt"), "12345").unwrap();
+
+        let root_listing = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Claude,
+            None,
+            |_| Ok(root_dir.clone()),
+            Some(&ssot_dir),
+        )
+        .unwrap();
+        assert!(root_listing.exists);
+        assert!(!root_listing.truncated);
+        assert_eq!(root_listing.current_dir, "");
+
+        let names: Vec<&str> = root_listing
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ".claude-plugin",
+                "hooks",
+                "skills",
+                ".mcp.json",
+                "alpha.txt",
+                "Zed.json"
+            ]
+        );
+        assert_eq!(root_listing.entries[0].kind, SyncExtraBrowseEntryKind::Dir);
+        assert!(root_listing.entries[0].selectable);
+        assert_eq!(root_listing.entries[2].name, "skills");
+        assert!(!root_listing.entries[2].selectable);
+        assert_eq!(
+            root_listing.entries[2].disabled_reason,
+            Some(SyncExtraBrowseDisabledReason::SkillsSsot)
+        );
+        assert_eq!(root_listing.entries[4].name, "alpha.txt");
+        assert_eq!(root_listing.entries[4].kind, SyncExtraBrowseEntryKind::File);
+        assert_eq!(root_listing.entries[4].size_bytes, Some(5));
+
+        let sub_listing = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Claude,
+            Some("hooks/"),
+            |_| Ok(root_dir.clone()),
+            Some(&ssot_dir),
+        )
+        .unwrap();
+        assert_eq!(sub_listing.current_dir, "hooks");
+        assert_eq!(
+            sub_listing
+                .entries
+                .iter()
+                .map(|e| (e.relative_path.as_str(), e.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("hooks/sub", SyncExtraBrowseEntryKind::Dir),
+                ("hooks/guard.sh", SyncExtraBrowseEntryKind::File),
+            ]
+        );
+
+        // 不存在的根目录或子目录返回 exists = false，不报错
+        let missing_root = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Codex,
+            None,
+            |_| Ok(tmp.path().join("missing-root")),
+            None,
+        )
+        .unwrap();
+        assert!(!missing_root.exists);
+        assert!(missing_root.entries.is_empty());
+
+        let missing_sub = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Claude,
+            Some("not-created-yet"),
+            |_| Ok(root_dir.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(!missing_sub.exists);
+
+        // 拒绝越界路径与将文件当作子目录浏览
+        for bad_sub in ["../outside", "/etc", "C:/Windows", "alpha.txt"] {
+            assert!(
+                list_sync_extra_root_entries_with_root(
+                    SyncExtraRoot::Claude,
+                    Some(bad_sub),
+                    |_| Ok(root_dir.clone()),
+                    None,
+                )
+                .is_err(),
+                "expected error for subdir {bad_sub:?}"
+            );
+        }
+
+        // 若当前环境允许创建符号链接，验证符号链接被标记为不可选且无法进入
+        let external = tmp.path().join("external");
+        fs::create_dir_all(&external).unwrap();
+        let link_path = root_dir.join("linked-dir");
+        #[cfg(unix)]
+        let symlink_created = std::os::unix::fs::symlink(&external, &link_path).is_ok();
+        #[cfg(windows)]
+        let symlink_created = std::os::windows::fs::symlink_dir(&external, &link_path).is_ok();
+
+        if symlink_created {
+            let listing = list_sync_extra_root_entries_with_root(
+                SyncExtraRoot::Claude,
+                None,
+                |_| Ok(root_dir.clone()),
+                None,
+            )
+            .unwrap();
+            let linked = listing
+                .entries
+                .iter()
+                .find(|e| e.name == "linked-dir")
+                .expect("linked-dir entry should be listed");
+            assert_eq!(linked.kind, SyncExtraBrowseEntryKind::Symlink);
+            assert!(!linked.selectable);
+            assert_eq!(
+                linked.disabled_reason,
+                Some(SyncExtraBrowseDisabledReason::Symlink)
+            );
+            assert!(list_sync_extra_root_entries_with_root(
+                SyncExtraRoot::Claude,
+                Some("linked-dir"),
+                |_| Ok(root_dir.clone()),
+                None,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn browse_root_truncates_large_directories() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path().join("large");
+        fs::create_dir_all(&root_dir).unwrap();
+        for idx in 0..(MAX_BROWSE_ENTRIES + 5) {
+            fs::write(root_dir.join(format!("item-{idx:04}.txt")), "").unwrap();
+        }
+
+        let result = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Claude,
+            None,
+            |_| Ok(root_dir.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(result.exists);
+        assert!(result.truncated);
+        assert_eq!(result.entries.len(), MAX_BROWSE_ENTRIES);
     }
 }

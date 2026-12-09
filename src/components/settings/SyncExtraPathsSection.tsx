@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { FolderPlus, Info, Loader2, Trash2 } from "lucide-react";
+import { FolderOpen, FolderPlus, Info, Loader2, Trash2 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { settingsApi, type AppId } from "@/lib/api";
 import { AppGlyph, type AppGlyphBadge } from "@/components/shell/AppGlyph";
@@ -15,6 +15,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { SyncExtraPathPickerDialog } from "./SyncExtraPathPickerDialog";
 import type { SyncExtraPathEntry, SyncExtraRoot } from "@/types";
 
 const MAX_SYNC_EXTRA_PATHS = 128;
@@ -268,6 +269,7 @@ export function SyncExtraPathsSection() {
   const [selectedRoot, setSelectedRoot] = useState<SyncExtraRoot>("claude");
   const [inputPath, setInputPath] = useState("");
   const [inputError, setInputError] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   const { data: paths = [], isLoading } = useQuery({
     queryKey: ["syncExtraPaths"],
@@ -335,6 +337,28 @@ export function SyncExtraPathsSection() {
     }
   };
 
+  const handleAddBatch = async (relativePaths: string[]) => {
+    const next: SyncExtraPathEntry[] = [...paths];
+    for (const rawPath of relativePaths) {
+      const validation = validateNewEntry(selectedRoot, rawPath, next);
+      if (validation.errorKey || !validation.normalized) {
+        throw new Error(
+          t(validation.errorKey ?? "settings.syncExtraPaths.errors.empty", {
+            max: MAX_SYNC_EXTRA_PATHS,
+          }),
+        );
+      }
+      next.push({
+        root: selectedRoot,
+        path: validation.normalized,
+        enabled: true,
+      });
+    }
+
+    await saveMutation.mutateAsync(next);
+    toast.success(t("settings.syncExtraPaths.saved"));
+  };
+
   const handleToggle = async (index: number, enabled: boolean) => {
     const next = paths.map((entry, idx) =>
       idx === index ? { ...entry, enabled } : entry,
@@ -357,6 +381,10 @@ export function SyncExtraPathsSection() {
   };
 
   const selectedResolvedDir = rootDirMap.get(selectedRoot);
+  const selectedRootMeta =
+    SYNC_EXTRA_ROOT_MAP.get(selectedRoot) ?? SYNC_EXTRA_ROOTS[0];
+  const selectedRootLabel =
+    rootLabelMap.get(selectedRoot) ?? t(selectedRootMeta.labelKey);
 
   return (
     <div className="space-y-4">
@@ -410,6 +438,20 @@ export function SyncExtraPathsSection() {
             className="text-xs flex-1 font-mono"
             disabled={saveMutation.isPending}
           />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setInputError(null);
+              setPickerOpen(true);
+            }}
+            disabled={saveMutation.isPending || selectedResolvedDir === ""}
+            className="shrink-0"
+          >
+            <FolderOpen className="h-3.5 w-3.5 mr-1.5" />
+            {t("settings.syncExtraPaths.browse")}
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -510,6 +552,22 @@ export function SyncExtraPathsSection() {
         <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
         <p>{t("settings.syncExtraPaths.hint")}</p>
       </div>
+
+      <SyncExtraPathPickerDialog
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        root={selectedRoot}
+        rootLabel={selectedRootLabel}
+        rootApp={selectedRootMeta.app}
+        rootBadge={
+          "badge" in selectedRootMeta ? selectedRootMeta.badge : undefined
+        }
+        resolvedRootDir={selectedResolvedDir}
+        existingPaths={paths}
+        maxPaths={MAX_SYNC_EXTRA_PATHS}
+        isSaving={saveMutation.isPending}
+        onConfirm={handleAddBatch}
+      />
     </div>
   );
 }

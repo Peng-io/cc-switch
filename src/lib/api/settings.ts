@@ -4,7 +4,9 @@ import type {
   WebDavSyncSettings,
   S3SyncSettings,
   RemoteSnapshotInfo,
+  SyncExtraBrowseResult,
   SyncExtraPathEntry,
+  SyncExtraRoot,
   SyncExtraRootInfo,
 } from "@/types";
 import type { AppId } from "./types";
@@ -296,6 +298,16 @@ export const settingsApi = {
 
   async getSyncExtraRoots(): Promise<SyncExtraRootInfo[]> {
     return await invoke("get_sync_extra_roots");
+  },
+
+  async listSyncExtraRootEntries(
+    root: SyncExtraRoot,
+    subdir?: string,
+  ): Promise<SyncExtraBrowseResult> {
+    return await invoke("list_sync_extra_root_entries", {
+      root,
+      ...(subdir ? { subdir } : {}),
+    });
   },
 
   async syncCurrentProvidersLive(): Promise<void> {

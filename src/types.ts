@@ -424,6 +424,31 @@ export interface SyncExtraRootInfo {
   resolvedDir: string;
 }
 
+export type SyncExtraBrowseEntryKind = "dir" | "file" | "symlink";
+
+export type SyncExtraBrowseDisabledReason =
+  | "symlink"
+  | "invalid_name"
+  | "skills_ssot";
+
+export interface SyncExtraBrowseEntry {
+  name: string;
+  relativePath: string;
+  kind: SyncExtraBrowseEntryKind;
+  sizeBytes: number | null;
+  selectable: boolean;
+  disabledReason?: SyncExtraBrowseDisabledReason;
+}
+
+export interface SyncExtraBrowseResult {
+  root: SyncExtraRoot;
+  resolvedRootDir: string;
+  currentDir: string;
+  exists: boolean;
+  truncated: boolean;
+  entries: SyncExtraBrowseEntry[];
+}
+
 /** 用量金额的显示方式；对应 Rust `UsageDisplaySettings`。值由前端校验兜底。 */
 export interface UsageDisplaySettings {
   /** 显示币种（见 `DISPLAY_CURRENCIES`），缺省为 USD */

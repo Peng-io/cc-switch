@@ -9,7 +9,11 @@ import {
   SyncExtraPathsSection,
 } from "@/components/settings/SyncExtraPathsSection";
 import { APP_IDS } from "@/config/appSpecs";
-import type { SyncExtraPathEntry, SyncExtraRootInfo } from "@/types";
+import type {
+  SyncExtraBrowseResult,
+  SyncExtraPathEntry,
+  SyncExtraRootInfo,
+} from "@/types";
 import zhLocale from "@/i18n/locales/zh.json";
 import zhTwLocale from "@/i18n/locales/zh-TW.json";
 import enLocale from "@/i18n/locales/en.json";
@@ -31,8 +35,11 @@ vi.mock("sonner", () => ({
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string, params?: Record<string, unknown>) =>
-      params?.dir ? `${key}:${params.dir}` : key,
+    t: (key: string, params?: Record<string, unknown>) => {
+      if (params?.dir) return `${key}:${params.dir}`;
+      if (params?.name) return `${key}:${params.name}`;
+      return key;
+    },
   }),
 }));
 
@@ -94,11 +101,22 @@ vi.mock("@/components/ui/select", () => ({
   ),
 }));
 
+vi.mock("@/components/ui/dialog", () => ({
+  Dialog: ({ open, children }: any) =>
+    open ? <div role="dialog">{children}</div> : null,
+  DialogContent: ({ children }: any) => <div>{children}</div>,
+  DialogHeader: ({ children }: any) => <div>{children}</div>,
+  DialogTitle: ({ children }: any) => <h2>{children}</h2>,
+  DialogDescription: ({ children }: any) => <p>{children}</p>,
+  DialogFooter: ({ children }: any) => <div>{children}</div>,
+}));
+
 const { settingsApiMock } = vi.hoisted(() => ({
   settingsApiMock: {
     getSyncExtraPaths: vi.fn(),
     setSyncExtraPaths: vi.fn(),
     getSyncExtraRoots: vi.fn(),
+    listSyncExtraRootEntries: vi.fn(),
   },
 }));
 
@@ -155,12 +173,21 @@ describe("SyncExtraPathsSection", () => {
     settingsApiMock.getSyncExtraPaths.mockReset();
     settingsApiMock.setSyncExtraPaths.mockReset();
     settingsApiMock.getSyncExtraRoots.mockReset();
+    settingsApiMock.listSyncExtraRootEntries.mockReset();
 
     settingsApiMock.getSyncExtraPaths.mockResolvedValue([]);
     settingsApiMock.setSyncExtraPaths.mockImplementation(
       async (paths: SyncExtraPathEntry[]) => paths,
     );
     settingsApiMock.getSyncExtraRoots.mockResolvedValue(ALL_MOCK_ROOTS);
+    settingsApiMock.listSyncExtraRootEntries.mockResolvedValue({
+      root: "claude",
+      resolvedRootDir: "/home/user/.claude",
+      currentDir: "",
+      exists: true,
+      truncated: false,
+      entries: [],
+    } satisfies SyncExtraBrowseResult);
   });
 
   it("covers every AppId in order and defines i18n labels in all 8 locales", () => {
@@ -186,13 +213,44 @@ describe("SyncExtraPathsSection", () => {
       trLocale,
     ];
     for (const locale of locales) {
-      const rootLabels = locale.settings.syncExtraPaths.roots as Record<
+      const syncExtra = locale.settings.syncExtraPaths as Record<
         string,
-        string
+        unknown
       >;
+      expect(syncExtra.browse).toBeTruthy();
+
+      const rootLabels = syncExtra.roots as Record<string, string>;
       for (const root of SYNC_EXTRA_ROOTS) {
         const key = root.labelKey.split(".").pop() ?? "";
         expect(rootLabels[key]).toBeTruthy();
+      }
+
+      const pickerLabels = syncExtra.picker as Record<string, string>;
+      for (const key of [
+        "title",
+        "description",
+        "goUp",
+        "breadcrumbLabel",
+        "rootBreadcrumb",
+        "refresh",
+        "loadFailed",
+        "rootNotFound",
+        "emptyDir",
+        "truncatedNotice",
+        "selectItem",
+        "removeChip",
+        "selectedCount",
+        "clearSelection",
+        "confirmAdd",
+        "badgeAdded",
+        "badgeCoveredByParent",
+        "badgeHasChild",
+        "badgeSelectedParent",
+        "badgeSymlink",
+        "badgeInvalidName",
+        "badgeSkillsSsot",
+      ]) {
+        expect(pickerLabels[key]).toBeTruthy();
       }
     }
   });
@@ -300,5 +358,252 @@ describe("SyncExtraPathsSection", () => {
     await waitFor(() => {
       expect(settingsApiMock.setSyncExtraPaths).toHaveBeenLastCalledWith([]);
     });
+  });
+
+  it("opens picker modal to browse folders, multi-select files/folders, and batch add", async () => {
+    settingsApiMock.listSyncExtraRootEntries.mockImplementation(
+      async (
+        _root: string,
+        subdir?: string,
+      ): Promise<SyncExtraBrowseResult> => {
+        if (subdir === "hooks") {
+          return {
+            root: "claude",
+            resolvedRootDir: "/home/user/.claude",
+            currentDir: "hooks",
+            exists: true,
+            truncated: false,
+            entries: [
+              {
+                name: "guard.sh",
+                relativePath: "hooks/guard.sh",
+                kind: "file",
+                sizeBytes: 256,
+                selectable: true,
+              },
+            ],
+          };
+        }
+        return {
+          root: "claude",
+          resolvedRootDir: "/home/user/.claude",
+          currentDir: "",
+          exists: true,
+          truncated: false,
+          entries: [
+            {
+              name: "hooks",
+              relativePath: "hooks",
+              kind: "dir",
+              sizeBytes: null,
+              selectable: true,
+            },
+            {
+              name: "plugins",
+              relativePath: "plugins",
+              kind: "dir",
+              sizeBytes: null,
+              selectable: true,
+            },
+            {
+              name: "skills",
+              relativePath: "skills",
+              kind: "dir",
+              sizeBytes: null,
+              selectable: false,
+              disabledReason: "skills_ssot",
+            },
+            {
+              name: ".mcp.json",
+              relativePath: ".mcp.json",
+              kind: "file",
+              sizeBytes: 128,
+              selectable: true,
+            },
+            {
+              name: "linked-dir",
+              relativePath: "linked-dir",
+              kind: "symlink",
+              sizeBytes: null,
+              selectable: false,
+              disabledReason: "symlink",
+            },
+          ],
+        };
+      },
+    );
+
+    renderSection();
+    await screen.findByText(
+      "settings.syncExtraPaths.resolvedRoot:/home/user/.claude",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    );
+
+    expect(await screen.findByText(".mcp.json")).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("settings.syncExtraPaths.picker.selectItem:skills"),
+    ).toBeDisabled();
+    expect(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:linked-dir",
+      ),
+    ).toBeDisabled();
+
+    // 在根目录勾选文件
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:.mcp.json",
+      ),
+    );
+
+    // 点击目录名进入 hooks 子目录并勾选子文件
+    fireEvent.click(screen.getByRole("button", { name: "hooks" }));
+    expect(await screen.findByText("guard.sh")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:guard.sh",
+      ),
+    );
+
+    // 通过面包屑返回根目录，再勾选 plugins 和父目录 hooks（自动替代 hooks/guard.sh）
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.picker.rootBreadcrumb",
+      }),
+    );
+    expect(await screen.findByText("plugins")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:plugins",
+      ),
+    );
+    fireEvent.click(
+      screen.getByLabelText("settings.syncExtraPaths.picker.selectItem:hooks"),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.picker.confirmAdd",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
+        { root: "claude", path: ".mcp.json", enabled: true },
+        { root: "claude", path: "plugins", enabled: true },
+        { root: "claude", path: "hooks", enabled: true },
+      ]);
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText(".mcp.json")).toBeInTheDocument();
+    expect(screen.getByText("plugins")).toBeInTheDocument();
+    expect(screen.getByText("hooks")).toBeInTheDocument();
+  });
+
+  it("disables existing or conflicting entries in picker and keeps modal open on save error", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "hooks/guard.sh", enabled: true },
+      { root: "claude", path: ".mcp.json", enabled: true },
+    ]);
+    settingsApiMock.listSyncExtraRootEntries.mockResolvedValue({
+      root: "claude",
+      resolvedRootDir: "/home/user/.claude",
+      currentDir: "",
+      exists: true,
+      truncated: false,
+      entries: [
+        {
+          name: "hooks",
+          relativePath: "hooks",
+          kind: "dir",
+          sizeBytes: null,
+          selectable: true,
+        },
+        {
+          name: "plugins",
+          relativePath: "plugins",
+          kind: "dir",
+          sizeBytes: null,
+          selectable: true,
+        },
+        {
+          name: ".mcp.json",
+          relativePath: ".mcp.json",
+          kind: "file",
+          sizeBytes: 64,
+          selectable: true,
+        },
+      ],
+    } satisfies SyncExtraBrowseResult);
+    settingsApiMock.setSyncExtraPaths.mockRejectedValueOnce(
+      new Error("resolved overlap"),
+    );
+
+    renderSection();
+    await screen.findByText("hooks/guard.sh");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    );
+
+    const hooksCheckbox = await screen.findByLabelText(
+      "settings.syncExtraPaths.picker.selectItem:hooks",
+    );
+    expect(hooksCheckbox).toBeDisabled();
+    expect(
+      screen.getByText("settings.syncExtraPaths.picker.badgeHasChild"),
+    ).toBeInTheDocument();
+
+    const mcpCheckbox = screen.getByLabelText(
+      "settings.syncExtraPaths.picker.selectItem:.mcp.json",
+    );
+    expect(mcpCheckbox).toBeDisabled();
+    expect(mcpCheckbox).toBeChecked();
+    expect(
+      screen.getByText("settings.syncExtraPaths.picker.badgeAdded"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:plugins",
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.picker.confirmAdd",
+      }),
+    );
+
+    expect(await screen.findByText("resolved overlap")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("shows missing directory hint in picker when root does not exist locally", async () => {
+    settingsApiMock.listSyncExtraRootEntries.mockResolvedValue({
+      root: "claude",
+      resolvedRootDir: "/home/user/.claude",
+      currentDir: "",
+      exists: false,
+      truncated: false,
+      entries: [],
+    } satisfies SyncExtraBrowseResult);
+
+    renderSection();
+    await screen.findByText(
+      "settings.syncExtraPaths.resolvedRoot:/home/user/.claude",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    );
+
+    expect(
+      await screen.findByText("settings.syncExtraPaths.picker.rootNotFound"),
+    ).toBeInTheDocument();
   });
 });

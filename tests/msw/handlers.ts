@@ -647,6 +647,23 @@ export const handlers = [
     ]),
   ),
   http.post(
+    `${TAURI_ENDPOINT}/list_sync_extra_root_entries`,
+    async ({ request }) => {
+      const { root = "claude", subdir = "" } = await withJson<{
+        root?: string;
+        subdir?: string;
+      }>(request);
+      return success({
+        root,
+        resolvedRootDir: `/home/user/.${root}`,
+        currentDir: subdir ?? "",
+        exists: true,
+        truncated: false,
+        entries: [],
+      });
+    },
+  ),
+  http.post(
     `${TAURI_ENDPOINT}/get_proxy_config_for_app`,
     async ({ request }) => {
       const { appType } = await withJson<{ appType: string }>(request);
