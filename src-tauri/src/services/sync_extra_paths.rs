@@ -35,6 +35,16 @@ const MAX_BROWSE_ENTRIES: usize = 500;
 /// 浏览单个目录时从文件系统读取的条目上限（留足排序余量同时限制内存）。
 const MAX_BROWSE_SCAN_ENTRIES: usize = 2_000;
 
+/// Windows 上正在执行的映像或瞬时句柄占用在 `rename` 时常见的错误码。
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// 针对 Windows 周期性短命进程（如状态栏工具）或杀软瞬时占用的 `rename` 退避序列（总计 1.5s）。
+#[cfg(windows)]
+const WINDOWS_RENAME_RETRY_DELAYS_MS: &[u64] = &[100, 200, 300, 400, 500];
+
 /// Windows 设备保留名（不区分大小写，且忽略扩展名）。
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -1428,7 +1438,7 @@ fn remove_empty_created_parents(created_parents: &[PathBuf]) {
 fn rollback_single_target(item: &AppliedTargetBackup) -> Result<(), AppError> {
     let displaced = item.transaction_dir.join("rolled-back-new");
     if fs::symlink_metadata(&item.target).is_ok() {
-        fs::rename(&item.target, &displaced).map_err(|e| {
+        rename_with_lock_retry(&item.target, &displaced).map_err(|e| {
             io_context_localized(
                 "sync.extra_paths.rollback_remove_failed",
                 format!("回滚时移出新文件失败: {}", item.target.display()),
@@ -1442,7 +1452,7 @@ fn rollback_single_target(item: &AppliedTargetBackup) -> Result<(), AppError> {
     }
 
     if item.had_live {
-        if let Err(err) = fs::rename(&item.previous_path, &item.target) {
+        if let Err(err) = rename_with_lock_retry(&item.previous_path, &item.target) {
             return Err(localized(
                 "sync.extra_paths.rollback_restore_failed",
                 format!(
@@ -1567,7 +1577,8 @@ fn apply_staged_extra_paths_with_roots(
 
     for plan in plans {
         match replace_single_target(&plan.source, &plan.target) {
-            Ok(applied) => backup.targets.push(applied),
+            Ok(Some(applied)) => backup.targets.push(applied),
+            Ok(None) => {}
             Err(err) => return Err(rollback_and_wrap_error(backup, err)),
         }
     }
@@ -1591,7 +1602,130 @@ fn rollback_and_wrap_error(backup: ExtraPathsBackup, cause: AppError) -> AppErro
     cause
 }
 
-fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBackup, AppError> {
+#[cfg(any(windows, test))]
+fn is_retryable_windows_lock_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(WINDOWS_ERROR_ACCESS_DENIED | WINDOWS_ERROR_SHARING_VIOLATION)
+    )
+}
+
+#[cfg(any(windows, test))]
+fn retry_on_windows_lock<F>(
+    mut op: F,
+    delays_ms: &[u64],
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut retry_idx = 0;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if retry_idx < delays_ms.len() && is_retryable_windows_lock_error(&err) => {
+                sleep(std::time::Duration::from_millis(delays_ms[retry_idx]));
+                retry_idx += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn rename_with_lock_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_on_windows_lock(
+            || fs::rename(from, to),
+            WINDOWS_RENAME_RETRY_DELAYS_MS,
+            std::thread::sleep,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+/// 跳过内容（以及 Unix 权限位）完全一致的普通文件，避免未变更的运行中可执行文件在全量同步时无谓触发替换锁。
+fn files_are_identical(
+    source: &Path,
+    source_meta: &fs::Metadata,
+    target: &Path,
+    target_meta: &fs::Metadata,
+) -> bool {
+    if !source_meta.is_file() || !target_meta.is_file() {
+        return false;
+    }
+    if source_meta.len() != target_meta.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (source_meta.permissions().mode() & 0o777) != (target_meta.permissions().mode() & 0o777)
+        {
+            return false;
+        }
+    }
+
+    let (Ok(mut src_file), Ok(mut dst_file)) = (fs::File::open(source), fs::File::open(target))
+    else {
+        return false;
+    };
+
+    let mut src_buf = vec![0u8; 64 * 1024];
+    let mut dst_buf = vec![0u8; 64 * 1024];
+    loop {
+        let Ok(src_len) = read_chunk(&mut src_file, &mut src_buf) else {
+            return false;
+        };
+        let Ok(dst_len) = read_chunk(&mut dst_file, &mut dst_buf) else {
+            return false;
+        };
+        if src_len != dst_len || src_buf[..src_len] != dst_buf[..dst_len] {
+            return false;
+        }
+        if src_len == 0 {
+            return true;
+        }
+    }
+}
+
+fn replace_single_target(
+    source: &Path,
+    target: &Path,
+) -> Result<Option<AppliedTargetBackup>, AppError> {
+    let source_meta = fs::symlink_metadata(source).map_err(|e| AppError::io(source, e))?;
+    if let Ok(target_meta) = fs::symlink_metadata(target) {
+        if is_link(target) {
+            return Err(localized(
+                "sync.extra_paths.target_symlink",
+                format!("目标路径是符号链接，已拒绝覆盖: {}", target.display()),
+                format!(
+                    "Target path is a symlink, refusing to overwrite: {}",
+                    target.display()
+                ),
+            ));
+        }
+        if files_are_identical(source, &source_meta, target, &target_meta) {
+            return Ok(None);
+        }
+    }
+
     let parent = target.parent().ok_or_else(|| {
         AppError::io(
             target,
@@ -1610,7 +1744,6 @@ fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBa
     let staged_new = transaction.path().join("new");
     let previous_path = transaction.path().join("previous");
 
-    let source_meta = fs::symlink_metadata(source).map_err(|e| AppError::io(source, e))?;
     if source_meta.is_dir() {
         copy_dir_preserving_files(source, &staged_new)?;
     } else {
@@ -1638,7 +1771,7 @@ fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBa
                 ),
             ));
         }
-        if let Err(error) = fs::rename(target, &previous_path) {
+        if let Err(error) = rename_with_lock_retry(target, &previous_path) {
             let _ = fs::remove_dir_all(&transaction_dir);
             return Err(io_context_localized(
                 "sync.extra_paths.rename_failed",
@@ -1649,7 +1782,7 @@ fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBa
         }
     }
 
-    if let Err(error) = fs::rename(&staged_new, target) {
+    if let Err(error) = rename_with_lock_retry(&staged_new, target) {
         let install_err = io_context_localized(
             "sync.extra_paths.rename_failed",
             format!("替换路径失败（{}）", target.display()),
@@ -1657,7 +1790,7 @@ fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBa
             error,
         );
         if had_live {
-            if let Err(rollback_io) = fs::rename(&previous_path, target) {
+            if let Err(rollback_io) = rename_with_lock_retry(&previous_path, target) {
                 return Err(localized(
                     "sync.extra_paths.replace_and_rollback_failed",
                     format!(
@@ -1680,13 +1813,13 @@ fn replace_single_target(source: &Path, target: &Path) -> Result<AppliedTargetBa
         return Err(install_err);
     }
 
-    Ok(AppliedTargetBackup {
+    Ok(Some(AppliedTargetBackup {
         target: target.to_path_buf(),
         transaction_dir,
         previous_path,
         had_live,
         created_parents,
-    })
+    }))
 }
 
 fn create_missing_parents(dir: &Path) -> Result<Vec<PathBuf>, AppError> {
@@ -2699,5 +2832,290 @@ mod tests {
             assert!(!extracted_plugins.join("aux.js").exists());
             assert!(!extracted_plugins.join("2026-04-01T12:00:00.json").exists());
         }
+    }
+
+    #[test]
+    fn apply_skips_identical_file_without_creating_backup_entry() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_claude = src_tmp.path().join("claude");
+        let dst_claude = dst_tmp.path().join("claude");
+        fs::create_dir_all(&src_claude).unwrap();
+        fs::create_dir_all(&dst_claude).unwrap();
+
+        let large_bin = vec![0x5Au8; 100_000];
+        fs::write(src_claude.join("statusline.exe"), &large_bin).unwrap();
+        fs::write(dst_claude.join("statusline.exe"), &large_bin).unwrap();
+        fs::write(src_claude.join("empty.txt"), b"").unwrap();
+        fs::write(dst_claude.join("empty.txt"), b"").unwrap();
+        fs::write(src_claude.join("hooks.json"), r#"{"v":2}"#).unwrap();
+        fs::write(dst_claude.join("hooks.json"), r#"{"v":1}"#).unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Claude, "statusline.exe", true),
+            entry(SyncExtraRoot::Claude, "empty.txt", true),
+            entry(SyncExtraRoot::Claude, "hooks.json", true),
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(
+            zip_extra_paths_with_roots(&entries, &zip_path, |_| Ok(src_claude.clone()), None)
+                .unwrap()
+        );
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let backup = apply_staged_extra_paths_with_roots(
+            &staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(backup.targets.len(), 1);
+        assert_eq!(backup.targets[0].target, dst_claude.join("hooks.json"));
+        assert_eq!(
+            fs::read_to_string(dst_claude.join("hooks.json")).unwrap(),
+            r#"{"v":2}"#
+        );
+        assert_eq!(
+            fs::read(dst_claude.join("statusline.exe")).unwrap(),
+            large_bin
+        );
+        assert!(fs::read(dst_claude.join("empty.txt")).unwrap().is_empty());
+
+        let tx_dirs = fs::read_dir(&dst_claude)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".extra-restore-")
+            })
+            .count();
+        assert_eq!(tx_dirs, 1);
+
+        backup.rollback().unwrap();
+        assert_eq!(
+            fs::read_to_string(dst_claude.join("hooks.json")).unwrap(),
+            r#"{"v":1}"#
+        );
+        assert_eq!(
+            fs::read(dst_claude.join("statusline.exe")).unwrap(),
+            large_bin
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let script_src = src_claude.join("guard.sh");
+            let script_dst = dst_claude.join("guard.sh");
+            fs::write(&script_src, "#!/bin/sh\necho ok\n").unwrap();
+            fs::write(&script_dst, "#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(&script_src, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&script_dst, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let script_entries = vec![entry(SyncExtraRoot::Claude, "guard.sh", true)];
+            let script_zip = src_tmp.path().join("script.zip");
+            assert!(zip_extra_paths_with_roots(
+                &script_entries,
+                &script_zip,
+                |_| Ok(src_claude.clone()),
+                None,
+            )
+            .unwrap());
+
+            let script_staged =
+                extract_extra_zip_to_staging(&fs::read(&script_zip).unwrap()).unwrap();
+            let script_backup = apply_staged_extra_paths_with_roots(
+                &script_staged,
+                &script_entries,
+                |_| Ok(dst_claude.clone()),
+                None,
+            )
+            .unwrap();
+            assert_eq!(script_backup.targets.len(), 1);
+            let mode = fs::metadata(&script_dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+            script_backup.commit();
+        }
+    }
+
+    #[test]
+    fn retry_on_windows_lock_retries_only_lock_errors_within_budget() {
+        let mut attempts = 0usize;
+        let mut delays = Vec::new();
+        retry_on_windows_lock(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_ACCESS_DENIED,
+                    )),
+                    2 => Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_SHARING_VIOLATION,
+                    )),
+                    _ => Ok(()),
+                }
+            },
+            &[100, 200, 300],
+            |d| delays.push(d.as_millis() as u64),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(delays, vec![100, 200]);
+
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_delays = Vec::new();
+        let err = retry_on_windows_lock(
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    WINDOWS_ERROR_ACCESS_DENIED,
+                ))
+            },
+            &[10, 20, 30],
+            |d| exhausted_delays.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_ACCESS_DENIED));
+        assert_eq!(exhausted_attempts, 4);
+        assert_eq!(exhausted_delays, vec![10, 20, 30]);
+
+        let mut non_retryable_attempts = 0usize;
+        let mut non_retryable_delays = Vec::new();
+        let err = retry_on_windows_lock(
+            || {
+                non_retryable_attempts += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            },
+            &[10, 20],
+            |d| non_retryable_delays.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_retryable_attempts, 1);
+        assert!(non_retryable_delays.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_handles_windows_locked_file_via_skip_and_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_claude = src_tmp.path().join("claude");
+        let dst_claude = dst_tmp.path().join("claude");
+        fs::create_dir_all(&src_claude).unwrap();
+        fs::create_dir_all(&dst_claude).unwrap();
+
+        let src_bin = src_claude.join("statusline.exe");
+        let dst_bin = dst_claude.join("statusline.exe");
+
+        // 1. 内容一致且目标被只读共享锁（禁止 rename/delete）持有时直接跳过
+        fs::write(&src_bin, b"MZ-same").unwrap();
+        fs::write(&dst_bin, b"MZ-same").unwrap();
+        let bin_entries = vec![entry(SyncExtraRoot::Claude, "statusline.exe", true)];
+        let same_zip = src_tmp.path().join("same.zip");
+        assert!(zip_extra_paths_with_roots(
+            &bin_entries,
+            &same_zip,
+            |_| Ok(src_claude.clone()),
+            None
+        )
+        .unwrap());
+        let same_staged = extract_extra_zip_to_staging(&fs::read(&same_zip).unwrap()).unwrap();
+
+        let read_only_lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dst_bin)
+            .unwrap();
+        assert!(fs::rename(&dst_bin, dst_claude.join("probe.exe")).is_err());
+
+        let backup = apply_staged_extra_paths_with_roots(
+            &same_staged,
+            &bin_entries,
+            |_| Ok(dst_claude.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(backup.targets.is_empty());
+        drop(read_only_lock);
+
+        // 2. 内容不同且目标被短暂独占锁持有 250ms，重试后应成功替换
+        fs::write(&src_bin, b"MZ-new").unwrap();
+        let update_zip = src_tmp.path().join("update.zip");
+        assert!(zip_extra_paths_with_roots(
+            &bin_entries,
+            &update_zip,
+            |_| Ok(src_claude.clone()),
+            None,
+        )
+        .unwrap());
+        let update_staged = extract_extra_zip_to_staging(&fs::read(&update_zip).unwrap()).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lock_path = dst_bin.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+        rx.recv().unwrap();
+
+        let backup = apply_staged_extra_paths_with_roots(
+            &update_staged,
+            &bin_entries,
+            |_| Ok(dst_claude.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        assert_eq!(fs::read(&dst_bin).unwrap(), b"MZ-new");
+        backup.commit();
+        holder.join().unwrap();
+
+        // 3. 持续持锁超出重试预算时，返回错误并回滚前面已替换的项
+        fs::write(src_claude.join("hooks.json"), r#"{"v":2}"#).unwrap();
+        fs::write(dst_claude.join("hooks.json"), r#"{"v":1}"#).unwrap();
+        fs::write(&src_bin, b"MZ-v3").unwrap();
+        let multi_entries = vec![
+            entry(SyncExtraRoot::Claude, "hooks.json", true),
+            entry(SyncExtraRoot::Claude, "statusline.exe", true),
+        ];
+        let fail_zip = src_tmp.path().join("fail.zip");
+        assert!(zip_extra_paths_with_roots(
+            &multi_entries,
+            &fail_zip,
+            |_| Ok(src_claude.clone()),
+            None,
+        )
+        .unwrap());
+        let fail_staged = extract_extra_zip_to_staging(&fs::read(&fail_zip).unwrap()).unwrap();
+
+        let persistent_lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dst_bin)
+            .unwrap();
+        let result = apply_staged_extra_paths_with_roots(
+            &fail_staged,
+            &multi_entries,
+            |_| Ok(dst_claude.clone()),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(dst_claude.join("hooks.json")).unwrap(),
+            r#"{"v":1}"#
+        );
+        drop(persistent_lock);
     }
 }
