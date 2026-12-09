@@ -997,6 +997,7 @@
       "add": "新增",
       "resolvedRoot": "目前根目錄：{{dir}}",
       "empty": "尚未設定自訂同步路徑。新增後，雲端同步上傳將額外打包為 extra.zip。",
+      "emptyForRoot": "{{root}} 尚未設定自訂同步路徑（其他應用共已設定 {{otherCount}} 項）。",
       "saved": "自訂同步路徑已儲存",
       "saveFailed": "儲存自訂同步路徑失敗：{{error}}",
       "toggleItem": "切換 {{path}} 的同步狀態",

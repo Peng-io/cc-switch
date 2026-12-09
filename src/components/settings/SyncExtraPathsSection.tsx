@@ -16,6 +16,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SyncExtraPathPickerDialog } from "./SyncExtraPathPickerDialog";
+import { cn } from "@/lib/utils";
 import type { SyncExtraPathEntry, SyncExtraRoot } from "@/types";
 
 const MAX_SYNC_EXTRA_PATHS = 128;
@@ -297,6 +298,24 @@ export function SyncExtraPathsSection() {
     return map;
   }, [t]);
 
+  const rootCountsMap = useMemo(() => {
+    const map = new Map<SyncExtraRoot, { enabled: number; total: number }>();
+    for (const entry of paths) {
+      const current = map.get(entry.root) ?? { enabled: 0, total: 0 };
+      current.total += 1;
+      if (entry.enabled) {
+        current.enabled += 1;
+      }
+      map.set(entry.root, current);
+    }
+    return map;
+  }, [paths]);
+
+  const visiblePaths = useMemo(
+    () => paths.filter((entry) => entry.root === selectedRoot),
+    [paths, selectedRoot],
+  );
+
   const saveMutation = useMutation({
     mutationFn: (nextPaths: SyncExtraPathEntry[]) =>
       settingsApi.setSyncExtraPaths(nextPaths),
@@ -359,9 +378,11 @@ export function SyncExtraPathsSection() {
     toast.success(t("settings.syncExtraPaths.saved"));
   };
 
-  const handleToggle = async (index: number, enabled: boolean) => {
-    const next = paths.map((entry, idx) =>
-      idx === index ? { ...entry, enabled } : entry,
+  const handleToggle = async (target: SyncExtraPathEntry, enabled: boolean) => {
+    const next = paths.map((entry) =>
+      entry.root === target.root && entry.path === target.path
+        ? { ...entry, enabled }
+        : entry,
     );
     try {
       await saveMutation.mutateAsync(next);
@@ -370,8 +391,10 @@ export function SyncExtraPathsSection() {
     }
   };
 
-  const handleRemove = async (index: number) => {
-    const next = paths.filter((_, idx) => idx !== index);
+  const handleRemove = async (target: SyncExtraPathEntry) => {
+    const next = paths.filter(
+      (entry) => !(entry.root === target.root && entry.path === target.path),
+    );
     try {
       await saveMutation.mutateAsync(next);
       toast.success(t("settings.syncExtraPaths.saved"));
@@ -390,7 +413,7 @@ export function SyncExtraPathsSection() {
     <div className="space-y-4">
       <div className="space-y-2">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div className="sm:w-56 shrink-0">
+          <div className="sm:w-64 shrink-0">
             <Select
               value={selectedRoot}
               onValueChange={(value) => {
@@ -400,25 +423,53 @@ export function SyncExtraPathsSection() {
               disabled={saveMutation.isPending}
             >
               <SelectTrigger
-                className="text-xs"
+                className="text-xs gap-1.5 [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1 [&>span]:items-center [&>svg]:shrink-0"
                 aria-label={t("settings.syncExtraPaths.rootLabel")}
               >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {SYNC_EXTRA_ROOTS.map((item) => (
-                  <SelectItem key={item.id} value={item.id}>
-                    <span className="inline-flex min-w-0 items-center gap-2">
-                      <AppGlyph
-                        app={item.app}
-                        size={14}
-                        badge={"badge" in item ? item.badge : undefined}
-                        badgeClassName="bg-popover"
-                      />
-                      <span className="truncate">{t(item.labelKey)}</span>
-                    </span>
-                  </SelectItem>
-                ))}
+                {SYNC_EXTRA_ROOTS.map((item) => {
+                  const counts = rootCountsMap.get(item.id);
+                  const countText =
+                    counts && counts.total > 0
+                      ? counts.enabled === counts.total
+                        ? String(counts.enabled)
+                        : `${counts.enabled}/${counts.total}`
+                      : null;
+                  return (
+                    <SelectItem
+                      key={item.id}
+                      value={item.id}
+                      className="[&>span:last-child]:flex [&>span:last-child]:min-w-0 [&>span:last-child]:flex-1 [&>span:last-child]:items-center"
+                    >
+                      <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                        <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                          <AppGlyph
+                            app={item.app}
+                            size={14}
+                            badge={"badge" in item ? item.badge : undefined}
+                            badgeClassName="bg-popover"
+                          />
+                          <span className="truncate">{t(item.labelKey)}</span>
+                        </span>
+                        {countText && (
+                          <span
+                            data-testid={`sync-extra-root-count-${item.id}`}
+                            className={cn(
+                              "inline-flex min-w-[18px] shrink-0 items-center justify-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums",
+                              counts && counts.enabled > 0
+                                ? "border-primary/30 bg-primary/10 text-primary"
+                                : "border-border bg-subtle text-fg-2",
+                            )}
+                          >
+                            {countText}
+                          </span>
+                        )}
+                      </span>
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
           </div>
@@ -488,13 +539,18 @@ export function SyncExtraPathsSection() {
         <div className="flex items-center justify-center py-4">
           <Loader2 className="h-4 w-4 animate-spin text-fg-2" />
         </div>
-      ) : paths.length === 0 ? (
+      ) : visiblePaths.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-fg-2">
-          {t("settings.syncExtraPaths.empty")}
+          {paths.length === 0
+            ? t("settings.syncExtraPaths.empty")
+            : t("settings.syncExtraPaths.emptyForRoot", {
+                root: selectedRootLabel,
+                otherCount: paths.length,
+              })}
         </div>
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border bg-subtle">
-          {paths.map((item, idx) => {
+          {visiblePaths.map((item) => {
             const rootMeta = SYNC_EXTRA_ROOT_MAP.get(item.root);
             return (
               <li
@@ -521,7 +577,7 @@ export function SyncExtraPathsSection() {
                   <Switch
                     checked={item.enabled}
                     onCheckedChange={(checked) =>
-                      void handleToggle(idx, checked)
+                      void handleToggle(item, checked)
                     }
                     disabled={saveMutation.isPending}
                     aria-label={t("settings.syncExtraPaths.toggleItem", {
@@ -533,7 +589,7 @@ export function SyncExtraPathsSection() {
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-fg-2 hover:text-destructive"
-                    onClick={() => void handleRemove(idx)}
+                    onClick={() => void handleRemove(item)}
                     disabled={saveMutation.isPending}
                     aria-label={t("settings.syncExtraPaths.removeItem", {
                       path: item.path,

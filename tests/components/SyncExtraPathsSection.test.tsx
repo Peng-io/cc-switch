@@ -75,7 +75,7 @@ function extractText(node: ReactNode): string {
     return String(node);
   }
   if (Array.isArray(node)) {
-    return node.map(extractText).join("");
+    return node.map(extractText).filter(Boolean).join(" ");
   }
   if (isValidElement<{ children?: ReactNode }>(node)) {
     return extractText(node.props.children);
@@ -218,6 +218,7 @@ describe("SyncExtraPathsSection", () => {
         unknown
       >;
       expect(syncExtra.browse).toBeTruthy();
+      expect(syncExtra.emptyForRoot).toBeTruthy();
 
       const rootLabels = syncExtra.roots as Record<string, string>;
       for (const root of SYNC_EXTRA_ROOTS) {
@@ -334,17 +335,78 @@ describe("SyncExtraPathsSection", () => {
     expect(settingsApiMock.setSyncExtraPaths).not.toHaveBeenCalled();
   });
 
-  it("toggles and removes entries", async () => {
+  it("filters visible list by selected root and displays per-root counts in dropdown", async () => {
     settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "hooks", enabled: true },
+      { root: "claude", path: ".mcp.json", enabled: true },
+      { root: "codex", path: "rules", enabled: true },
+      { root: "codex", path: "agents.md", enabled: false },
+      { root: "agy_desktop", path: "global_workflows", enabled: false },
+    ]);
+    renderSection();
+
+    // 默认选中 claude，仅显示 claude 下的条目
+    expect(await screen.findByText("hooks")).toBeInTheDocument();
+    expect(screen.getByText(".mcp.json")).toBeInTheDocument();
+    expect(screen.queryByText("rules")).not.toBeInTheDocument();
+    expect(screen.queryByText("global_workflows")).not.toBeInTheDocument();
+
+    const select = screen.getByTestId(
+      "sync-extra-root-select",
+    ) as HTMLSelectElement;
+    const optionTextByValue = new Map(
+      Array.from(select.options).map((opt) => [opt.value, opt.textContent]),
+    );
+    expect(optionTextByValue.get("claude")).toBe(
+      "settings.syncExtraPaths.roots.claude 2",
+    );
+    expect(optionTextByValue.get("codex")).toBe(
+      "settings.syncExtraPaths.roots.codex 1/2",
+    );
+    expect(optionTextByValue.get("agy_desktop")).toBe(
+      "settings.syncExtraPaths.roots.agyDesktop 0/1",
+    );
+    expect(optionTextByValue.get("gemini")).toBe(
+      "settings.syncExtraPaths.roots.gemini",
+    );
+
+    // 切换到未配置任何路径的应用时显示该应用专属空态，不误报全局为空
+    fireEvent.change(select, { target: { value: "gemini" } });
+    expect(
+      screen.getByText("settings.syncExtraPaths.emptyForRoot"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("hooks")).not.toBeInTheDocument();
+
+    // 切换到 codex 仅显示 codex 的条目
+    fireEvent.change(select, { target: { value: "codex" } });
+    expect(screen.getByText("rules")).toBeInTheDocument();
+    expect(screen.getByText("agents.md")).toBeInTheDocument();
+    expect(screen.queryByText("hooks")).not.toBeInTheDocument();
+  });
+
+  it("toggles and removes entries in filtered view without affecting other roots", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "hooks", enabled: true },
       { root: "agy_desktop", path: "global_workflows", enabled: true },
     ]);
     renderSection();
 
-    await screen.findByText("global_workflows");
+    expect(await screen.findByText("hooks")).toBeInTheDocument();
+    expect(screen.queryByText("global_workflows")).not.toBeInTheDocument();
+
+    const select = screen.getByTestId(
+      "sync-extra-root-select",
+    ) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "agy_desktop" } });
+
+    expect(await screen.findByText("global_workflows")).toBeInTheDocument();
+    expect(screen.queryByText("hooks")).not.toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("switch"));
 
     await waitFor(() => {
       expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
+        { root: "claude", path: "hooks", enabled: true },
         { root: "agy_desktop", path: "global_workflows", enabled: false },
       ]);
     });
@@ -356,7 +418,9 @@ describe("SyncExtraPathsSection", () => {
     );
 
     await waitFor(() => {
-      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenLastCalledWith([]);
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenLastCalledWith([
+        { root: "claude", path: "hooks", enabled: true },
+      ]);
     });
   });
 
