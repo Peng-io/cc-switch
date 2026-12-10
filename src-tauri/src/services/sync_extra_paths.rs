@@ -389,7 +389,7 @@ impl ManagedFileHints {
 
 /// 收集全部由 CC Switch Skills 同步管理的目录（SSOT 目录 + 各应用 `skills/` 投影目录）。
 fn collect_managed_skills_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |path: PathBuf| {
         let normalized = canonical_or_normalized_path(&path);
         if !dirs
@@ -3405,13 +3405,13 @@ mod tests {
         )
         .unwrap();
 
-        let find = |listing: &SyncExtraBrowseResult, name: &str| {
+        fn find<'a>(listing: &'a SyncExtraBrowseResult, name: &str) -> &'a SyncExtraBrowseEntry {
             listing
                 .entries
                 .iter()
                 .find(|e| e.name == name)
                 .unwrap_or_else(|| panic!("missing entry {name}"))
-        };
+        }
 
         let skills_entry = find(&root_listing, "skills");
         assert!(!skills_entry.selectable);
