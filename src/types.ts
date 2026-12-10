@@ -429,7 +429,10 @@ export type SyncExtraBrowseEntryKind = "dir" | "file" | "symlink";
 export type SyncExtraBrowseDisabledReason =
   | "symlink"
   | "invalid_name"
-  | "skills_ssot";
+  | "skills_ssot"
+  | "contains_skills";
+
+export type SyncExtraBrowseManagedHint = "prompts" | "mcp" | "builtin_config";
 
 export interface SyncExtraBrowseEntry {
   name: string;
@@ -438,6 +441,7 @@ export interface SyncExtraBrowseEntry {
   sizeBytes: number | null;
   selectable: boolean;
   disabledReason?: SyncExtraBrowseDisabledReason;
+  managedHint?: SyncExtraBrowseManagedHint;
 }
 
 export interface SyncExtraBrowseResult {

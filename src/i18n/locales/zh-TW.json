@@ -1063,7 +1063,16 @@
         "badgeSelectedParent": "已選上層",
         "badgeSymlink": "符號連結",
         "badgeInvalidName": "名稱不支援",
-        "badgeSkillsSsot": "Skills 目錄"
+        "badgeSkillsSsot": "Skills 目錄",
+        "badgeSkillsSsotTooltip": "由 CC Switch Skills 同步管理，無需透過自訂路徑重複同步。",
+        "badgeContainsSkills": "含 Skills 目錄",
+        "badgeContainsSkillsTooltip": "此目錄包含 CC Switch 託管的 Skills 目錄，不可整體勾選；請點擊進入選擇其中的其他檔案或子目錄。",
+        "hintPrompts": "Prompts 已同步",
+        "hintPromptsTooltip": "CC Switch Prompts 已同步此檔案；若已在 Prompts 中啟用項目，下載快照時會被覆蓋。",
+        "hintMcp": "MCP 已同步",
+        "hintMcpTooltip": "CC Switch MCP 已同步此檔案；下載快照時已啟用的 MCP 設定會寫回此檔案。",
+        "hintBuiltinConfig": "含內建同步項",
+        "hintBuiltinConfigTooltip": "CC Switch 會向此檔案同步供應商或 MCP 設定；仍可依需求勾選以同步其他欄位，但託管欄位會被覆蓋。"
       }
     },
     "autoReload": "資料已重新整理",

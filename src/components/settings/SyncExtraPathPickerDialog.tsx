@@ -252,17 +252,47 @@ export function SyncExtraPathPickerDialog({
       entry.disabledReason !== "invalid_name" &&
       entry.disabledReason !== "skills_ssot";
 
+    const managedHint =
+      entry.managedHint === "prompts"
+        ? {
+            label: t("settings.syncExtraPaths.picker.hintPrompts"),
+            tooltip: t("settings.syncExtraPaths.picker.hintPromptsTooltip"),
+          }
+        : entry.managedHint === "mcp"
+          ? {
+              label: t("settings.syncExtraPaths.picker.hintMcp"),
+              tooltip: t("settings.syncExtraPaths.picker.hintMcpTooltip"),
+            }
+          : entry.managedHint === "builtin_config"
+            ? {
+                label: t("settings.syncExtraPaths.picker.hintBuiltinConfig"),
+                tooltip: t(
+                  "settings.syncExtraPaths.picker.hintBuiltinConfigTooltip",
+                ),
+              }
+            : null;
+
     if (!entry.selectable) {
       const badgeKey =
         entry.disabledReason === "symlink"
           ? "settings.syncExtraPaths.picker.badgeSymlink"
           : entry.disabledReason === "skills_ssot"
             ? "settings.syncExtraPaths.picker.badgeSkillsSsot"
-            : "settings.syncExtraPaths.picker.badgeInvalidName";
+            : entry.disabledReason === "contains_skills"
+              ? "settings.syncExtraPaths.picker.badgeContainsSkills"
+              : "settings.syncExtraPaths.picker.badgeInvalidName";
+      const badgeTooltip =
+        entry.disabledReason === "skills_ssot"
+          ? t("settings.syncExtraPaths.picker.badgeSkillsSsotTooltip")
+          : entry.disabledReason === "contains_skills"
+            ? t("settings.syncExtraPaths.picker.badgeContainsSkillsTooltip")
+            : undefined;
       return {
         checked: false,
         checkboxDisabled: true,
         badge: t(badgeKey),
+        badgeTooltip,
+        managedHint: null,
         muted: true,
         canEnterDir,
       };
@@ -273,6 +303,8 @@ export function SyncExtraPathPickerDialog({
         checked: true,
         checkboxDisabled: true,
         badge: t("settings.syncExtraPaths.picker.badgeAdded"),
+        badgeTooltip: undefined,
+        managedHint,
         muted: false,
         canEnterDir,
       };
@@ -283,6 +315,8 @@ export function SyncExtraPathPickerDialog({
         checked: true,
         checkboxDisabled: true,
         badge: t("settings.syncExtraPaths.picker.badgeCoveredByParent"),
+        badgeTooltip: undefined,
+        managedHint,
         muted: true,
         canEnterDir,
       };
@@ -293,6 +327,8 @@ export function SyncExtraPathPickerDialog({
         checked: false,
         checkboxDisabled: true,
         badge: t("settings.syncExtraPaths.picker.badgeHasChild"),
+        badgeTooltip: undefined,
+        managedHint: null,
         muted: true,
         canEnterDir,
       };
@@ -303,6 +339,8 @@ export function SyncExtraPathPickerDialog({
         checked: true,
         checkboxDisabled: true,
         badge: t("settings.syncExtraPaths.picker.badgeSelectedParent"),
+        badgeTooltip: undefined,
+        managedHint,
         muted: true,
         canEnterDir,
       };
@@ -312,6 +350,8 @@ export function SyncExtraPathPickerDialog({
       checked: isSelected,
       checkboxDisabled: isSaving,
       badge: null as string | null,
+      badgeTooltip: undefined,
+      managedHint,
       muted: false,
       canEnterDir,
     };
@@ -497,7 +537,10 @@ export function SyncExtraPathPickerDialog({
                           </span>
                           <span className="flex shrink-0 items-center gap-2">
                             {state.badge && (
-                              <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-fg-2">
+                              <span
+                                className="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-fg-2"
+                                title={state.badgeTooltip}
+                              >
                                 {state.badge}
                               </span>
                             )}
@@ -529,9 +572,20 @@ export function SyncExtraPathPickerDialog({
                               {entry.name}
                             </span>
                           </span>
-                          <span className="flex shrink-0 items-center gap-2">
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            {state.managedHint && (
+                              <span
+                                className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
+                                title={state.managedHint.tooltip}
+                              >
+                                {state.managedHint.label}
+                              </span>
+                            )}
                             {state.badge ? (
-                              <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-fg-2">
+                              <span
+                                className="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-fg-2"
+                                title={state.badgeTooltip}
+                              >
                                 {state.badge}
                               </span>
                             ) : entry.kind === "file" &&

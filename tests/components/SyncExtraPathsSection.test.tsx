@@ -251,6 +251,15 @@ describe("SyncExtraPathsSection", () => {
         "badgeSymlink",
         "badgeInvalidName",
         "badgeSkillsSsot",
+        "badgeSkillsSsotTooltip",
+        "badgeContainsSkills",
+        "badgeContainsSkillsTooltip",
+        "hintPrompts",
+        "hintPromptsTooltip",
+        "hintMcp",
+        "hintMcpTooltip",
+        "hintBuiltinConfig",
+        "hintBuiltinConfigTooltip",
       ]) {
         expect(pickerLabels[key]).toBeTruthy();
       }
@@ -782,5 +791,137 @@ describe("SyncExtraPathsSection", () => {
       "hooks",
     );
     expect(screen.queryByText("hooks/guard.sh")).not.toBeInTheDocument();
+  });
+
+  it("displays built-in sync hints while keeping files selectable and allows entering contains_skills folders", async () => {
+    settingsApiMock.listSyncExtraRootEntries.mockImplementation(
+      async (
+        _root: string,
+        subdir?: string,
+      ): Promise<SyncExtraBrowseResult> => {
+        if (subdir === "config") {
+          return {
+            root: "claude",
+            resolvedRootDir: "/home/user/.claude",
+            currentDir: "config",
+            exists: true,
+            truncated: false,
+            entries: [
+              {
+                name: "skills",
+                relativePath: "config/skills",
+                kind: "dir",
+                sizeBytes: null,
+                selectable: false,
+                disabledReason: "skills_ssot",
+              },
+              {
+                name: "mcp_config.json",
+                relativePath: "config/mcp_config.json",
+                kind: "file",
+                sizeBytes: 256,
+                selectable: true,
+                managedHint: "mcp",
+              },
+            ],
+          };
+        }
+        return {
+          root: "claude",
+          resolvedRootDir: "/home/user/.claude",
+          currentDir: "",
+          exists: true,
+          truncated: false,
+          entries: [
+            {
+              name: "config",
+              relativePath: "config",
+              kind: "dir",
+              sizeBytes: null,
+              selectable: false,
+              disabledReason: "contains_skills",
+            },
+            {
+              name: "CLAUDE.md",
+              relativePath: "CLAUDE.md",
+              kind: "file",
+              sizeBytes: 512,
+              selectable: true,
+              managedHint: "prompts",
+            },
+            {
+              name: "settings.json",
+              relativePath: "settings.json",
+              kind: "file",
+              sizeBytes: 1024,
+              selectable: true,
+              managedHint: "builtin_config",
+            },
+          ],
+        };
+      },
+    );
+
+    renderSection();
+    await screen.findByText(
+      "settings.syncExtraPaths.resolvedRoot:/home/user/.claude",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.syncExtraPaths.browse" }),
+    );
+
+    const configCheckbox = await screen.findByLabelText(
+      "settings.syncExtraPaths.picker.selectItem:config",
+    );
+    expect(configCheckbox).toBeDisabled();
+    expect(
+      screen.getByText("settings.syncExtraPaths.picker.badgeContainsSkills"),
+    ).toBeInTheDocument();
+
+    const promptHint = screen.getByText(
+      "settings.syncExtraPaths.picker.hintPrompts",
+    );
+    expect(promptHint).toHaveAttribute(
+      "title",
+      "settings.syncExtraPaths.picker.hintPromptsTooltip",
+    );
+    expect(
+      screen.getByText("settings.syncExtraPaths.picker.hintBuiltinConfig"),
+    ).toBeInTheDocument();
+
+    const promptCheckbox = screen.getByLabelText(
+      "settings.syncExtraPaths.picker.selectItem:CLAUDE.md",
+    );
+    expect(promptCheckbox).not.toBeDisabled();
+    fireEvent.click(promptCheckbox);
+
+    // 含 Skills 目录的父文件夹允许点击进入选择内部文件
+    fireEvent.click(screen.getByRole("button", { name: /config/ }));
+    expect(await screen.findByText("mcp_config.json")).toBeInTheDocument();
+    expect(
+      screen.getByText("settings.syncExtraPaths.picker.hintMcp"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("settings.syncExtraPaths.picker.selectItem:skills"),
+    ).toBeDisabled();
+
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.picker.selectItem:mcp_config.json",
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.picker.confirmAdd",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
+        { root: "claude", path: "CLAUDE.md", enabled: true },
+        { root: "claude", path: "config/mcp_config.json", enabled: true },
+      ]);
+    });
   });
 });

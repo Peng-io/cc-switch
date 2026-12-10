@@ -303,6 +303,16 @@ pub enum SyncExtraBrowseDisabledReason {
     Symlink,
     InvalidName,
     SkillsSsot,
+    ContainsSkills,
+}
+
+/// 浏览自定义同步根目录时，条目与 CC Switch 内置同步机制重叠的提示类型（仅提示，仍允许按需勾选）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncExtraBrowseManagedHint {
+    Prompts,
+    Mcp,
+    BuiltinConfig,
 }
 
 /// 浏览自定义同步根目录单层内容时的单条目录项。
@@ -316,6 +326,8 @@ pub struct SyncExtraBrowseEntry {
     pub selectable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<SyncExtraBrowseDisabledReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_hint: Option<SyncExtraBrowseManagedHint>,
 }
 
 /// 浏览自定义同步根目录单层内容的返回结果。
@@ -330,23 +342,172 @@ pub struct SyncExtraBrowseResult {
     pub entries: Vec<SyncExtraBrowseEntry>,
 }
 
+#[derive(Debug, Default)]
+struct ManagedFileHints {
+    prompts: Vec<PathBuf>,
+    mcp: Vec<PathBuf>,
+    builtin_config: Vec<PathBuf>,
+}
+
+impl ManagedFileHints {
+    fn normalized(&self) -> Self {
+        Self {
+            prompts: self
+                .prompts
+                .iter()
+                .map(|p| canonical_or_normalized_path(p))
+                .collect(),
+            mcp: self
+                .mcp
+                .iter()
+                .map(|p| canonical_or_normalized_path(p))
+                .collect(),
+            builtin_config: self
+                .builtin_config
+                .iter()
+                .map(|p| canonical_or_normalized_path(p))
+                .collect(),
+        }
+    }
+
+    fn classify(&self, canonical_entry: &Path) -> Option<SyncExtraBrowseManagedHint> {
+        if self.prompts.iter().any(|p| paths_equal(canonical_entry, p)) {
+            Some(SyncExtraBrowseManagedHint::Prompts)
+        } else if self.mcp.iter().any(|p| paths_equal(canonical_entry, p)) {
+            Some(SyncExtraBrowseManagedHint::Mcp)
+        } else if self
+            .builtin_config
+            .iter()
+            .any(|p| paths_equal(canonical_entry, p))
+        {
+            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+        } else {
+            None
+        }
+    }
+}
+
+/// 收集全部由 CC Switch Skills 同步管理的目录（SSOT 目录 + 各应用 `skills/` 投影目录）。
+fn collect_managed_skills_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        let normalized = canonical_or_normalized_path(&path);
+        if !dirs
+            .iter()
+            .any(|existing| paths_equal(existing, &normalized))
+        {
+            dirs.push(normalized);
+        }
+    };
+
+    if let Ok(ssot) = SkillService::get_ssot_dir() {
+        push_unique(ssot);
+    }
+    for app in &AppType::ALL {
+        if let Ok(dir) = SkillService::get_app_skills_dir(app) {
+            push_unique(dir);
+        }
+    }
+    // `SkillService::get_app_skills_dir(AppType::Qoder)` 只返回当前选中版本，这里把国际版与国内版一并纳入。
+    push_unique(
+        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global).join("skills"),
+    );
+    push_unique(
+        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn).join("skills"),
+    );
+    dirs
+}
+
+/// 收集由 CC Switch Prompts / MCP / Provider 内置同步写入的常见文件，用于在文件浏览弹窗中给出非阻断提示。
+fn collect_managed_file_hints() -> ManagedFileHints {
+    let mut prompts = Vec::new();
+    for app in &AppType::ALL {
+        // Pi 的 AGENTS.md 不会由 `PromptService::sync_to_live` 投影，不标为 Prompts 托管。
+        if matches!(app, AppType::ClaudeDesktop | AppType::Pi) {
+            continue;
+        }
+        if let Ok(path) = crate::prompt_files::prompt_file_path(app) {
+            prompts.push(path);
+        }
+    }
+    prompts.push(
+        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global).join("AGENTS.md"),
+    );
+    prompts.push(
+        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn).join("AGENTS.md"),
+    );
+
+    let mut mcp = vec![
+        crate::agy_config::customizations_dir().join("mcp_config.json"),
+        crate::codebuddy_config::data_dir().join(".mcp.json"),
+        crate::codebuddy_config::data_dir().join("mcp.json"),
+        crate::copilot_config::mcp_config_path(),
+        crate::kimi_config::data_dir().join("mcp.json"),
+        crate::mcode_config::data_dir().join("mcp.json"),
+        crate::workbuddy_config::data_dir().join("mcp.json"),
+        crate::zcode_config::get_zcode_cli_config_path(),
+        crate::config::get_claude_mcp_path(),
+    ];
+    if let Ok(path) = crate::omp_config::get_omp_mcp_path() {
+        mcp.push(path);
+    }
+    if let Ok(dir) = crate::pi_config::get_pi_agent_dir() {
+        mcp.push(dir.join("mcp.json"));
+    }
+
+    let mut builtin_config = vec![
+        crate::config::get_claude_settings_path(),
+        crate::codex_config::get_codex_config_path(),
+        crate::codex_config::get_codex_auth_path(),
+        crate::gemini_config::get_gemini_settings_path(),
+        crate::gemini_config::get_gemini_env_path(),
+        crate::grok_config::get_grok_config_path(),
+        crate::openclaw_config::get_openclaw_config_path(),
+        crate::hermes_config::get_hermes_config_path(),
+        crate::copilot_config::settings_path(),
+        crate::copilot_config::providers_path(),
+        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global)
+            .join("settings.json"),
+        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn).join("settings.json"),
+        crate::zcode_config::get_zcode_provider_config_path(),
+    ];
+    if let Ok(path) = crate::opencode_config::get_opencode_config_path() {
+        builtin_config.push(path);
+    }
+    builtin_config.extend(crate::dsh_config::read_paths());
+
+    ManagedFileHints {
+        prompts,
+        mcp,
+        builtin_config,
+    }
+}
+
 /// 按需浏览指定自定义同步根目录（或其子目录）的单层文件与文件夹。
 ///
-/// 严格限制在所选根目录内，不跟随目录内符号链接，并标注不可同步项（符号链接、
-/// 不合法文件名、Skills SSOT 目录）以便前端禁用勾选。
+/// 严格限制在所选根目录内，不跟随目录内符号链接；标注不可同步项（符号链接、
+/// 不合法文件名、CC Switch 托管的 Skills 目录）与内置同步提示项（Prompts / MCP / 配置）。
 pub fn list_sync_extra_root_entries(
     root: SyncExtraRoot,
     subdir: Option<&str>,
 ) -> Result<SyncExtraBrowseResult, AppError> {
-    let ssot_dir = SkillService::get_ssot_dir().ok();
-    list_sync_extra_root_entries_with_root(root, subdir, |r| r.resolve_dir(), ssot_dir.as_deref())
+    let managed_skills_dirs = collect_managed_skills_dirs();
+    let managed_hints = collect_managed_file_hints();
+    list_sync_extra_root_entries_with_root(
+        root,
+        subdir,
+        |r| r.resolve_dir(),
+        &managed_skills_dirs,
+        &managed_hints,
+    )
 }
 
 fn list_sync_extra_root_entries_with_root(
     root: SyncExtraRoot,
     subdir: Option<&str>,
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
-    skills_ssot_dir: Option<&Path>,
+    managed_skills_dirs: &[PathBuf],
+    managed_hints: &ManagedFileHints,
 ) -> Result<SyncExtraBrowseResult, AppError> {
     let root_dir = resolve_root(root).map_err(|err| resolve_root_dir_error(root, err))?;
     let resolved_root_dir = root_dir.to_string_lossy().into_owned();
@@ -445,10 +606,12 @@ fn list_sync_extra_root_entries_with_root(
         ));
     }
 
-    let canonical_ssot = skills_ssot_dir.map(canonical_or_normalized_path);
-    let check_ssot_overlap = canonical_ssot
-        .as_deref()
-        .is_some_and(|ssot| paths_overlap(&canonical_target, ssot));
+    let relevant_skills_dirs: Vec<PathBuf> = managed_skills_dirs
+        .iter()
+        .map(|dir| canonical_or_normalized_path(dir))
+        .filter(|dir| paths_overlap(&canonical_target, dir))
+        .collect();
+    let normalized_hints = managed_hints.normalized();
 
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -507,6 +670,7 @@ fn list_sync_extra_root_entries_with_root(
                 continue;
             };
 
+        let mut managed_hint = None;
         if selectable {
             let preserves_exact_path = !name.contains('/')
                 && !name.contains('\\')
@@ -514,16 +678,24 @@ fn list_sync_extra_root_entries_with_root(
                     .ok()
                     .as_deref()
                     == Some(relative_path.as_str());
+            let canonical_entry = canonical_target.join(name);
             if !preserves_exact_path {
                 selectable = false;
                 disabled_reason = Some(SyncExtraBrowseDisabledReason::InvalidName);
-            } else if check_ssot_overlap
-                && canonical_ssot
-                    .as_deref()
-                    .is_some_and(|ssot| paths_overlap(&canonical_target.join(name), ssot))
+            } else if relevant_skills_dirs
+                .iter()
+                .any(|skills_dir| path_is_within_root(&canonical_entry, skills_dir))
             {
                 selectable = false;
                 disabled_reason = Some(SyncExtraBrowseDisabledReason::SkillsSsot);
+            } else if relevant_skills_dirs
+                .iter()
+                .any(|skills_dir| path_strictly_contains(&canonical_entry, skills_dir))
+            {
+                selectable = false;
+                disabled_reason = Some(SyncExtraBrowseDisabledReason::ContainsSkills);
+            } else if kind == SyncExtraBrowseEntryKind::File {
+                managed_hint = normalized_hints.classify(&canonical_entry);
             }
         }
 
@@ -535,6 +707,7 @@ fn list_sync_extra_root_entries_with_root(
             size_bytes,
             selectable,
             disabled_reason,
+            managed_hint,
         });
     }
 
@@ -779,6 +952,56 @@ fn validate_no_resolved_path_overlaps_with_roots(
     Ok(())
 }
 
+/// 校验已启用的自定义同步路径是否与 CC Switch 托管的 Skills 目录（SSOT 或各应用 `skills/`）重叠。
+pub fn validate_no_managed_skills_overlap(entries: &[SyncExtraPathEntry]) -> Result<(), AppError> {
+    let managed_skills_dirs = collect_managed_skills_dirs();
+    validate_no_managed_skills_overlap_with_roots(
+        entries,
+        |root| root.resolve_dir(),
+        &managed_skills_dirs,
+    )
+}
+
+fn validate_no_managed_skills_overlap_with_roots(
+    entries: &[SyncExtraPathEntry],
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_skills_dirs: &[PathBuf],
+) -> Result<(), AppError> {
+    if managed_skills_dirs.is_empty() {
+        return Ok(());
+    }
+    let normalized_skills: Vec<PathBuf> = managed_skills_dirs
+        .iter()
+        .map(|dir| canonical_or_normalized_path(dir))
+        .collect();
+    for entry in entries.iter().filter(|e| e.enabled) {
+        let Ok(root_dir) = resolve_root(entry.root) else {
+            continue;
+        };
+        let target = join_relative_path(&root_dir, &entry.path);
+        let canonical_target = canonical_or_normalized_path(&target);
+        if normalized_skills
+            .iter()
+            .any(|skills_dir| paths_overlap(&canonical_target, skills_dir))
+        {
+            return Err(localized(
+                "sync.extra_paths.managed_skills_overlap",
+                format!(
+                    "自定义同步路径与 CC Switch 托管的 Skills 目录重叠，请通过 Skills 同步管理（{} / {}）",
+                    entry.root.as_str(),
+                    entry.path
+                ),
+                format!(
+                    "Custom sync path overlaps a CC Switch managed Skills directory; manage it via Skills sync instead ({} / {})",
+                    entry.root.as_str(),
+                    entry.path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_root_dir_error(root: SyncExtraRoot, err: AppError) -> AppError {
     localized(
         "sync.extra_paths.root_dir_unavailable",
@@ -828,12 +1051,12 @@ pub(crate) fn zip_extra_paths(
     entries: &[SyncExtraPathEntry],
     dest_path: &Path,
 ) -> Result<bool, AppError> {
-    let ssot_dir = SkillService::get_ssot_dir().ok();
+    let managed_skills_dirs = collect_managed_skills_dirs();
     zip_extra_paths_with_roots(
         entries,
         dest_path,
         |root| root.resolve_dir(),
-        ssot_dir.as_deref(),
+        &managed_skills_dirs,
     )
 }
 
@@ -841,7 +1064,7 @@ fn zip_extra_paths_with_roots(
     entries: &[SyncExtraPathEntry],
     dest_path: &Path,
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
-    skills_ssot_dir: Option<&Path>,
+    managed_skills_dirs: &[PathBuf],
 ) -> Result<bool, AppError> {
     let mut enabled: Vec<&SyncExtraPathEntry> = entries.iter().filter(|e| e.enabled).collect();
     if enabled.is_empty() {
@@ -849,7 +1072,10 @@ fn zip_extra_paths_with_roots(
     }
     enabled.sort_by(|a, b| a.root.cmp(&b.root).then_with(|| a.path.cmp(&b.path)));
 
-    let canonical_ssot = skills_ssot_dir.map(canonical_or_normalized_path);
+    let canonical_skills_dirs: Vec<PathBuf> = managed_skills_dirs
+        .iter()
+        .map(|dir| canonical_or_normalized_path(dir))
+        .collect();
     let mut plans: Vec<PlannedZipEntry<'_>> = Vec::new();
 
     for entry in enabled {
@@ -889,12 +1115,12 @@ fn zip_extra_paths_with_roots(
             );
             continue;
         }
-        if canonical_ssot
-            .as_deref()
-            .is_some_and(|ssot| paths_overlap(&canonical_target, ssot))
+        if canonical_skills_dirs
+            .iter()
+            .any(|skills_dir| paths_overlap(&canonical_target, skills_dir))
         {
             log::warn!(
-                "[Sync] Skipping extra path overlapping Skills SSOT: {} / {}",
+                "[Sync] Skipping extra path overlapping managed Skills directory: {} / {}",
                 entry.root.as_str(),
                 entry.path
             );
@@ -1500,12 +1726,12 @@ pub(crate) fn apply_staged_extra_paths(
     staged: &StagedExtraArchive,
     entries: &[SyncExtraPathEntry],
 ) -> Result<ExtraPathsBackup, AppError> {
-    let ssot_dir = SkillService::get_ssot_dir().ok();
+    let managed_skills_dirs = collect_managed_skills_dirs();
     apply_staged_extra_paths_with_roots(
         staged,
         entries,
         |root| root.resolve_dir(),
-        ssot_dir.as_deref(),
+        &managed_skills_dirs,
     )
 }
 
@@ -1513,9 +1739,12 @@ fn apply_staged_extra_paths_with_roots(
     staged: &StagedExtraArchive,
     entries: &[SyncExtraPathEntry],
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
-    skills_ssot_dir: Option<&Path>,
+    managed_skills_dirs: &[PathBuf],
 ) -> Result<ExtraPathsBackup, AppError> {
-    let canonical_ssot = skills_ssot_dir.map(canonical_or_normalized_path);
+    let canonical_skills_dirs: Vec<PathBuf> = managed_skills_dirs
+        .iter()
+        .map(|dir| canonical_or_normalized_path(dir))
+        .collect();
     let mut plans: Vec<PlannedApplyEntry<'_>> = Vec::new();
 
     for entry in entries.iter().filter(|e| e.enabled) {
@@ -1545,12 +1774,12 @@ fn apply_staged_extra_paths_with_roots(
         }
 
         let canonical_target = canonical_or_normalized_path(&target);
-        if canonical_ssot
-            .as_deref()
-            .is_some_and(|ssot| paths_overlap(&canonical_target, ssot))
+        if canonical_skills_dirs
+            .iter()
+            .any(|skills_dir| paths_overlap(&canonical_target, skills_dir))
         {
             log::warn!(
-                "[Sync] Skipping restore of extra path overlapping Skills SSOT: {} / {}",
+                "[Sync] Skipping restore of extra path overlapping managed Skills directory: {} / {}",
                 entry.root.as_str(),
                 entry.path
             );
@@ -1953,12 +2182,26 @@ fn comparable_path_components(path: &Path) -> Vec<String> {
     parts
 }
 
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let a_parts = comparable_path_components(a);
+    let b_parts = comparable_path_components(b);
+    !a_parts.is_empty() && a_parts == b_parts
+}
+
 fn path_is_within_root(target: &Path, root: &Path) -> bool {
     let target_parts = comparable_path_components(target);
     let root_parts = comparable_path_components(root);
     !root_parts.is_empty()
         && target_parts.len() >= root_parts.len()
         && target_parts[..root_parts.len()] == root_parts[..]
+}
+
+fn path_strictly_contains(ancestor: &Path, descendant: &Path) -> bool {
+    let ancestor_parts = comparable_path_components(ancestor);
+    let descendant_parts = comparable_path_components(descendant);
+    !ancestor_parts.is_empty()
+        && descendant_parts.len() > ancestor_parts.len()
+        && descendant_parts[..ancestor_parts.len()] == ancestor_parts[..]
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -2362,8 +2605,7 @@ mod tests {
 
         let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
         let has_content =
-            zip_extra_paths_with_roots(&entries, &zip_path, |root| Ok(src_dir(root)), None)
-                .unwrap();
+            zip_extra_paths_with_roots(&entries, &zip_path, |root| Ok(src_dir(root)), &[]).unwrap();
         assert!(has_content);
 
         // 在目标端预置旧文件和本机独有文件，验证覆盖与回滚
@@ -2382,7 +2624,7 @@ mod tests {
         let raw = fs::read(&zip_path).unwrap();
         let staged = extract_extra_zip_to_staging(&raw).unwrap();
         let backup =
-            apply_staged_extra_paths_with_roots(&staged, &entries, |root| Ok(dst_dir(root)), None)
+            apply_staged_extra_paths_with_roots(&staged, &entries, |root| Ok(dst_dir(root)), &[])
                 .unwrap();
 
         assert_eq!(
@@ -2492,7 +2734,7 @@ mod tests {
                 SyncExtraRoot::AgyConfig => overlap_dir.join("config"),
                 other => src_tmp.path().join(other.as_str()),
             }),
-            None,
+            &[],
         )
         .is_err());
         assert!(!overlapping_zip.exists());
@@ -2508,7 +2750,7 @@ mod tests {
                 SyncExtraRoot::AgyConfig => src_agy_cfg.clone(),
                 other => src_tmp.path().join(other.as_str()),
             }),
-            None,
+            &[],
         )
         .unwrap());
 
@@ -2527,7 +2769,7 @@ mod tests {
                 SyncExtraRoot::AgyConfig => dst_gemini.join("config"),
                 other => dst_tmp.path().join(other.as_str()),
             }),
-            None,
+            &[],
         )
         .is_err());
         assert_eq!(
@@ -2544,7 +2786,7 @@ mod tests {
             &[entry(SyncExtraRoot::Claude, "nonexistent", true)],
             &zip_path,
             |_| Ok(tmp.path().join("claude")),
-            None,
+            &[],
         )
         .unwrap();
         assert!(!has_content);
@@ -2595,6 +2837,14 @@ mod tests {
         let cleared = db.set_sync_extra_paths(Vec::new()).unwrap();
         assert!(cleared.is_empty());
         assert!(db.get_sync_extra_paths().unwrap().is_empty());
+
+        // 启用的托管 Skills 目录应被保存校验拒绝，禁用态允许保留以便用户清理
+        assert!(db
+            .set_sync_extra_paths(vec![entry(SyncExtraRoot::Claude, "skills", true)])
+            .is_err());
+        assert!(db
+            .set_sync_extra_paths(vec![entry(SyncExtraRoot::Claude, "skills", false)])
+            .is_ok());
     }
 
     #[test]
@@ -2602,6 +2852,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let root_dir = tmp.path().join("claude");
         let ssot_dir = root_dir.join("skills");
+        let no_hints = ManagedFileHints::default();
         fs::create_dir_all(root_dir.join(".claude-plugin")).unwrap();
         fs::create_dir_all(root_dir.join("hooks/sub")).unwrap();
         fs::create_dir_all(&ssot_dir).unwrap();
@@ -2616,7 +2867,8 @@ mod tests {
             SyncExtraRoot::Claude,
             None,
             |_| Ok(root_dir.clone()),
-            Some(&ssot_dir),
+            std::slice::from_ref(&ssot_dir),
+            &no_hints,
         )
         .unwrap();
         assert!(root_listing.exists);
@@ -2668,7 +2920,8 @@ mod tests {
             SyncExtraRoot::Claude,
             Some("hooks/"),
             |_| Ok(root_dir.clone()),
-            Some(&ssot_dir),
+            std::slice::from_ref(&ssot_dir),
+            &no_hints,
         )
         .unwrap();
         assert_eq!(sub_listing.current_dir, "hooks");
@@ -2689,7 +2942,8 @@ mod tests {
             SyncExtraRoot::Codex,
             None,
             |_| Ok(tmp.path().join("missing-root")),
-            None,
+            &[],
+            &no_hints,
         )
         .unwrap();
         assert!(!missing_root.exists);
@@ -2699,7 +2953,8 @@ mod tests {
             SyncExtraRoot::Claude,
             Some("not-created-yet"),
             |_| Ok(root_dir.clone()),
-            None,
+            &[],
+            &no_hints,
         )
         .unwrap();
         assert!(!missing_sub.exists);
@@ -2718,7 +2973,8 @@ mod tests {
                     SyncExtraRoot::Claude,
                     Some(bad_sub),
                     |_| Ok(root_dir.clone()),
-                    None,
+                    &[],
+                    &no_hints,
                 )
                 .is_err(),
                 "expected error for subdir {bad_sub:?}"
@@ -2739,7 +2995,8 @@ mod tests {
                 SyncExtraRoot::Claude,
                 None,
                 |_| Ok(root_dir.clone()),
-                None,
+                &[],
+                &no_hints,
             )
             .unwrap();
             let linked = listing
@@ -2757,7 +3014,8 @@ mod tests {
                 SyncExtraRoot::Claude,
                 Some("linked-dir"),
                 |_| Ok(root_dir.clone()),
-                None,
+                &[],
+                &no_hints,
             )
             .is_err());
         }
@@ -2776,7 +3034,8 @@ mod tests {
             SyncExtraRoot::Claude,
             None,
             |_| Ok(root_dir.clone()),
-            None,
+            &[],
+            &ManagedFileHints::default(),
         )
         .unwrap();
         assert!(result.exists);
@@ -2818,13 +3077,10 @@ mod tests {
 
             let zip_path = tmp.path().join(REMOTE_EXTRA_ZIP);
             let entries = vec![entry(SyncExtraRoot::Claude, "plugins", true)];
-            assert!(zip_extra_paths_with_roots(
-                &entries,
-                &zip_path,
-                |_| Ok(root_dir.clone()),
-                None,
-            )
-            .unwrap());
+            assert!(
+                zip_extra_paths_with_roots(&entries, &zip_path, |_| Ok(root_dir.clone()), &[],)
+                    .unwrap()
+            );
 
             let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
             let extracted_plugins = staged.entry_source(SyncExtraRoot::Claude, "plugins");
@@ -2859,18 +3115,14 @@ mod tests {
 
         let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
         assert!(
-            zip_extra_paths_with_roots(&entries, &zip_path, |_| Ok(src_claude.clone()), None)
+            zip_extra_paths_with_roots(&entries, &zip_path, |_| Ok(src_claude.clone()), &[])
                 .unwrap()
         );
 
         let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
-        let backup = apply_staged_extra_paths_with_roots(
-            &staged,
-            &entries,
-            |_| Ok(dst_claude.clone()),
-            None,
-        )
-        .unwrap();
+        let backup =
+            apply_staged_extra_paths_with_roots(&staged, &entries, |_| Ok(dst_claude.clone()), &[])
+                .unwrap();
 
         assert_eq!(backup.targets.len(), 1);
         assert_eq!(backup.targets[0].target, dst_claude.join("hooks.json"));
@@ -2922,7 +3174,7 @@ mod tests {
                 &script_entries,
                 &script_zip,
                 |_| Ok(src_claude.clone()),
-                None,
+                &[],
             )
             .unwrap());
 
@@ -2932,7 +3184,7 @@ mod tests {
                 &script_staged,
                 &script_entries,
                 |_| Ok(dst_claude.clone()),
-                None,
+                &[],
             )
             .unwrap();
             assert_eq!(script_backup.targets.len(), 1);
@@ -3023,7 +3275,7 @@ mod tests {
             &bin_entries,
             &same_zip,
             |_| Ok(src_claude.clone()),
-            None
+            &[]
         )
         .unwrap());
         let same_staged = extract_extra_zip_to_staging(&fs::read(&same_zip).unwrap()).unwrap();
@@ -3039,7 +3291,7 @@ mod tests {
             &same_staged,
             &bin_entries,
             |_| Ok(dst_claude.clone()),
-            None,
+            &[],
         )
         .unwrap();
         assert!(backup.targets.is_empty());
@@ -3052,7 +3304,7 @@ mod tests {
             &bin_entries,
             &update_zip,
             |_| Ok(src_claude.clone()),
-            None,
+            &[],
         )
         .unwrap());
         let update_staged = extract_extra_zip_to_staging(&fs::read(&update_zip).unwrap()).unwrap();
@@ -3074,7 +3326,7 @@ mod tests {
             &update_staged,
             &bin_entries,
             |_| Ok(dst_claude.clone()),
-            None,
+            &[],
         )
         .unwrap();
         assert_eq!(backup.targets.len(), 1);
@@ -3095,7 +3347,7 @@ mod tests {
             &multi_entries,
             &fail_zip,
             |_| Ok(src_claude.clone()),
-            None,
+            &[],
         )
         .unwrap());
         let fail_staged = extract_extra_zip_to_staging(&fs::read(&fail_zip).unwrap()).unwrap();
@@ -3109,7 +3361,7 @@ mod tests {
             &fail_staged,
             &multi_entries,
             |_| Ok(dst_claude.clone()),
-            None,
+            &[],
         );
         assert!(result.is_err());
         assert_eq!(
@@ -3117,5 +3369,236 @@ mod tests {
             r#"{"v":1}"#
         );
         drop(persistent_lock);
+    }
+
+    #[test]
+    fn browse_root_marks_app_skills_ancestor_and_managed_file_hints() {
+        let tmp = tempdir().unwrap();
+        let gemini_dir = tmp.path().join(".gemini");
+        let agy_skills = gemini_dir.join("config/skills");
+        fs::create_dir_all(&agy_skills).unwrap();
+        fs::create_dir_all(gemini_dir.join("skills")).unwrap();
+        fs::write(gemini_dir.join("GEMINI.md"), "# prompt").unwrap();
+        fs::write(gemini_dir.join("settings.json"), "{}").unwrap();
+        fs::write(gemini_dir.join("custom.txt"), "ok").unwrap();
+        fs::write(gemini_dir.join("config/AGENTS.md"), "# agy").unwrap();
+        fs::write(gemini_dir.join("config/mcp_config.json"), "{}").unwrap();
+        fs::write(gemini_dir.join("config/hooks.json"), "{}").unwrap();
+
+        let managed_skills = vec![gemini_dir.join("skills"), agy_skills];
+        let hints = ManagedFileHints {
+            prompts: vec![
+                gemini_dir.join("GEMINI.md"),
+                gemini_dir.join("config/AGENTS.md"),
+            ],
+            mcp: vec![gemini_dir.join("config/mcp_config.json")],
+            builtin_config: vec![gemini_dir.join("settings.json")],
+        };
+
+        // 根目录：skills 直接禁用为 SkillsSsot；config 包含下级 skills 标为 ContainsSkills；文件标对应 hint 且仍可选
+        let root_listing = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Gemini,
+            None,
+            |_| Ok(gemini_dir.clone()),
+            &managed_skills,
+            &hints,
+        )
+        .unwrap();
+
+        let find = |listing: &SyncExtraBrowseResult, name: &str| {
+            listing
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("missing entry {name}"))
+        };
+
+        let skills_entry = find(&root_listing, "skills");
+        assert!(!skills_entry.selectable);
+        assert_eq!(
+            skills_entry.disabled_reason,
+            Some(SyncExtraBrowseDisabledReason::SkillsSsot)
+        );
+
+        let config_entry = find(&root_listing, "config");
+        assert!(!config_entry.selectable);
+        assert_eq!(
+            config_entry.disabled_reason,
+            Some(SyncExtraBrowseDisabledReason::ContainsSkills)
+        );
+
+        let prompt_entry = find(&root_listing, "GEMINI.md");
+        assert!(prompt_entry.selectable);
+        assert_eq!(
+            prompt_entry.managed_hint,
+            Some(SyncExtraBrowseManagedHint::Prompts)
+        );
+
+        let settings_entry = find(&root_listing, "settings.json");
+        assert!(settings_entry.selectable);
+        assert_eq!(
+            settings_entry.managed_hint,
+            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+        );
+
+        let custom_entry = find(&root_listing, "custom.txt");
+        assert!(custom_entry.selectable);
+        assert_eq!(custom_entry.managed_hint, None);
+
+        // 进入 config 后，可勾选内部非 skills 文件并正确标注 Prompts / MCP 提示，skills 本身被禁选
+        let sub_listing = list_sync_extra_root_entries_with_root(
+            SyncExtraRoot::Gemini,
+            Some("config"),
+            |_| Ok(gemini_dir.clone()),
+            &managed_skills,
+            &hints,
+        )
+        .unwrap();
+        assert_eq!(
+            find(&sub_listing, "skills").disabled_reason,
+            Some(SyncExtraBrowseDisabledReason::SkillsSsot)
+        );
+        assert_eq!(
+            find(&sub_listing, "AGENTS.md").managed_hint,
+            Some(SyncExtraBrowseManagedHint::Prompts)
+        );
+        assert_eq!(
+            find(&sub_listing, "mcp_config.json").managed_hint,
+            Some(SyncExtraBrowseManagedHint::Mcp)
+        );
+        assert!(find(&sub_listing, "hooks.json").selectable);
+        assert_eq!(find(&sub_listing, "hooks.json").managed_hint, None);
+    }
+
+    #[test]
+    fn validate_and_sync_exclude_app_skills_dirs() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_claude = src_tmp.path().join("claude");
+        let dst_claude = dst_tmp.path().join("claude");
+        fs::create_dir_all(src_claude.join("skills/demo")).unwrap();
+        fs::write(src_claude.join("skills/demo/SKILL.md"), "# remote").unwrap();
+        fs::write(src_claude.join("hooks.json"), r#"{"ok":true}"#).unwrap();
+        fs::create_dir_all(dst_claude.join("skills/local")).unwrap();
+        fs::write(dst_claude.join("skills/local/SKILL.md"), "# local").unwrap();
+
+        let src_skills = vec![src_claude.join("skills")];
+        let dst_skills = vec![dst_claude.join("skills")];
+
+        // 保存校验拦截启用的 skills 及其子路径，允许禁用项通过
+        assert!(validate_no_managed_skills_overlap_with_roots(
+            &[entry(SyncExtraRoot::Claude, "skills", true)],
+            |_| Ok(src_claude.clone()),
+            &src_skills,
+        )
+        .is_err());
+        assert!(validate_no_managed_skills_overlap_with_roots(
+            &[entry(SyncExtraRoot::Claude, "skills/demo", true)],
+            |_| Ok(src_claude.clone()),
+            &src_skills,
+        )
+        .is_err());
+        assert!(validate_no_managed_skills_overlap_with_roots(
+            &[
+                entry(SyncExtraRoot::Claude, "skills", false),
+                entry(SyncExtraRoot::Claude, "hooks.json", true),
+            ],
+            |_| Ok(src_claude.clone()),
+            &src_skills,
+        )
+        .is_ok());
+
+        // 打包阶段自动跳过托管 skills 目录，仅打包其他有效项
+        let entries = vec![
+            entry(SyncExtraRoot::Claude, "skills", true),
+            entry(SyncExtraRoot::Claude, "hooks.json", true),
+        ];
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_roots(
+            &entries,
+            &zip_path,
+            |_| Ok(src_claude.clone()),
+            &src_skills,
+        )
+        .unwrap());
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        assert!(!staged
+            .entry_source(SyncExtraRoot::Claude, "skills")
+            .exists());
+        assert!(staged
+            .entry_source(SyncExtraRoot::Claude, "hooks.json")
+            .exists());
+
+        // 即使旧快照里夹带了 skills 目录，还原阶段也会跳过，不覆盖本机 skills
+        let legacy_zip = src_tmp.path().join("legacy.zip");
+        assert!(
+            zip_extra_paths_with_roots(&entries, &legacy_zip, |_| Ok(src_claude.clone()), &[],)
+                .unwrap()
+        );
+        let legacy_staged = extract_extra_zip_to_staging(&fs::read(&legacy_zip).unwrap()).unwrap();
+        let backup = apply_staged_extra_paths_with_roots(
+            &legacy_staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &dst_skills,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        assert!(dst_claude.join("skills/local/SKILL.md").exists());
+        assert!(!dst_claude.join("skills/demo").exists());
+        assert_eq!(
+            fs::read_to_string(dst_claude.join("hooks.json")).unwrap(),
+            r#"{"ok":true}"#
+        );
+        backup.commit();
+    }
+
+    #[test]
+    fn collect_managed_paths_cover_apps_and_skip_pi_prompt() {
+        let skills_dirs = collect_managed_skills_dirs();
+        let claude_skills = canonical_or_normalized_path(
+            &SyncExtraRoot::Claude.resolve_dir().unwrap().join("skills"),
+        );
+        let qoder_skills = canonical_or_normalized_path(
+            &SyncExtraRoot::Qoder.resolve_dir().unwrap().join("skills"),
+        );
+        let qoder_cn_skills = canonical_or_normalized_path(
+            &SyncExtraRoot::QoderCn.resolve_dir().unwrap().join("skills"),
+        );
+        assert!(skills_dirs.iter().any(|d| paths_equal(d, &claude_skills)));
+        assert!(skills_dirs.iter().any(|d| paths_equal(d, &qoder_skills)));
+        assert!(skills_dirs.iter().any(|d| paths_equal(d, &qoder_cn_skills)));
+
+        let hints = collect_managed_file_hints().normalized();
+        let claude_prompt = canonical_or_normalized_path(
+            &SyncExtraRoot::Claude
+                .resolve_dir()
+                .unwrap()
+                .join("CLAUDE.md"),
+        );
+        assert_eq!(
+            hints.classify(&claude_prompt),
+            Some(SyncExtraBrowseManagedHint::Prompts)
+        );
+        let codebuddy_mcp = canonical_or_normalized_path(
+            &SyncExtraRoot::Codebuddy
+                .resolve_dir()
+                .unwrap()
+                .join(".mcp.json"),
+        );
+        assert_eq!(
+            hints.classify(&codebuddy_mcp),
+            Some(SyncExtraBrowseManagedHint::Mcp)
+        );
+        let claude_settings =
+            canonical_or_normalized_path(&crate::config::get_claude_settings_path());
+        assert_eq!(
+            hints.classify(&claude_settings),
+            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+        );
+        if let Ok(pi_dir) = SyncExtraRoot::Pi.resolve_dir() {
+            let pi_prompt = canonical_or_normalized_path(&pi_dir.join("AGENTS.md"));
+            assert_eq!(hints.classify(&pi_prompt), None);
+        }
     }
 }

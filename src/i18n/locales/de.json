@@ -1063,7 +1063,16 @@
         "badgeSelectedParent": "Parent selected",
         "badgeSymlink": "Symlink",
         "badgeInvalidName": "Unsupported name",
-        "badgeSkillsSsot": "Skills dir"
+        "badgeSkillsSsot": "Skills dir",
+        "badgeSkillsSsotTooltip": "Managed by CC Switch Skills sync; no need to sync it via custom paths.",
+        "badgeContainsSkills": "Contains Skills dir",
+        "badgeContainsSkillsTooltip": "This folder contains a CC Switch managed Skills directory and cannot be selected as a whole. Open it to pick other files or subfolders.",
+        "hintPrompts": "Synced by Prompts",
+        "hintPromptsTooltip": "Synced by CC Switch Prompts. If a prompt is enabled for this app, snapshot restores will overwrite this file.",
+        "hintMcp": "Synced by MCP",
+        "hintMcpTooltip": "Synced by CC Switch MCP. Snapshot restores will project enabled MCP servers back into this file.",
+        "hintBuiltinConfig": "Includes built-in sync",
+        "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       }
     },
     "autoReload": "Daten aktualisiert",

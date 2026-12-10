@@ -332,6 +332,7 @@ impl Database {
         let normalized =
             crate::services::sync_extra_paths::normalize_and_validate_extra_paths(entries)?;
         crate::services::sync_extra_paths::validate_no_resolved_path_overlaps(&normalized)?;
+        crate::services::sync_extra_paths::validate_no_managed_skills_overlap(&normalized)?;
         if normalized.is_empty() {
             let conn = lock_conn!(self.conn);
             conn.execute(
