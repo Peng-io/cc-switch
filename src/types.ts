@@ -414,6 +414,7 @@ export type SyncExtraRoot =
   | "omp"
   | "copilot"
   | "workbuddy"
+  | "workbuddy_ai"
   | "codebuddy"
   | "zcode"
   | "qoder"

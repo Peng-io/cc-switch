@@ -93,8 +93,10 @@ pub enum SyncExtraRoot {
     Omp,
     /// Copilot CLI 配置目录（默认 `~/.copilot`）
     Copilot,
-    /// WorkBuddy 配置目录（默认 `~/.workbuddy`）
+    /// WorkBuddy 国内版配置目录（默认 `~/.workbuddy`）
     Workbuddy,
+    /// WorkBuddy AI 国际版配置目录（默认 `~/.workbuddy-ai`）
+    WorkbuddyAi,
     /// CodeBuddy 配置目录（默认 `~/.codebuddy`）
     Codebuddy,
     /// ZCode 配置目录（默认 `~/.zcode`）
@@ -107,7 +109,7 @@ pub enum SyncExtraRoot {
 
 impl SyncExtraRoot {
     /// 全部受支持的自定义同步根目录，顺序与 `AppType::ALL` 一致。
-    pub const ALL: [SyncExtraRoot; 22] = [
+    pub const ALL: [SyncExtraRoot; 23] = [
         SyncExtraRoot::Claude,
         SyncExtraRoot::ClaudeDesktop,
         SyncExtraRoot::Codex,
@@ -126,6 +128,7 @@ impl SyncExtraRoot {
         SyncExtraRoot::Omp,
         SyncExtraRoot::Copilot,
         SyncExtraRoot::Workbuddy,
+        SyncExtraRoot::WorkbuddyAi,
         SyncExtraRoot::Codebuddy,
         SyncExtraRoot::Zcode,
         SyncExtraRoot::Qoder,
@@ -152,6 +155,7 @@ impl SyncExtraRoot {
             Self::Omp => "omp",
             Self::Copilot => "copilot",
             Self::Workbuddy => "workbuddy",
+            Self::WorkbuddyAi => "workbuddy_ai",
             Self::Codebuddy => "codebuddy",
             Self::Zcode => "zcode",
             Self::Qoder => "qoder",
@@ -179,6 +183,7 @@ impl SyncExtraRoot {
             "omp" => Some(Self::Omp),
             "copilot" => Some(Self::Copilot),
             "workbuddy" => Some(Self::Workbuddy),
+            "workbuddy_ai" => Some(Self::WorkbuddyAi),
             "codebuddy" => Some(Self::Codebuddy),
             "zcode" => Some(Self::Zcode),
             "qoder" => Some(Self::Qoder),
@@ -205,7 +210,7 @@ impl SyncExtraRoot {
             Self::AgyCli | Self::AgyConfig | Self::AgyDesktop => AppType::Agy,
             Self::Omp => AppType::Omp,
             Self::Copilot => AppType::Copilot,
-            Self::Workbuddy => AppType::WorkBuddy,
+            Self::Workbuddy | Self::WorkbuddyAi => AppType::WorkBuddy,
             Self::Codebuddy => AppType::Codebuddy,
             Self::Zcode => AppType::ZCode,
             Self::Qoder | Self::QoderCn => AppType::Qoder,
@@ -231,7 +236,12 @@ impl SyncExtraRoot {
             Self::AgyDesktop => Ok(crate::agy_config::desktop_dir()),
             Self::Omp => crate::omp_config::get_omp_agent_dir(),
             Self::Copilot => Ok(crate::copilot_config::copilot_dir()),
-            Self::Workbuddy => Ok(crate::workbuddy_config::data_dir()),
+            Self::Workbuddy => Ok(crate::workbuddy_config::data_dir_for(
+                crate::workbuddy_config::WorkBuddyEdition::Cn,
+            )),
+            Self::WorkbuddyAi => Ok(crate::workbuddy_config::data_dir_for(
+                crate::workbuddy_config::WorkBuddyEdition::Global,
+            )),
             Self::Codebuddy => Ok(crate::codebuddy_config::data_dir()),
             Self::Zcode => Ok(crate::zcode_config::get_zcode_dir()),
             Self::Qoder => Ok(crate::qoder_config::data_dir(
@@ -408,13 +418,16 @@ fn collect_managed_skills_dirs() -> Vec<PathBuf> {
             push_unique(dir);
         }
     }
-    // `SkillService::get_app_skills_dir(AppType::Qoder)` 只返回当前选中版本，这里把国际版与国内版一并纳入。
+    // `SkillService::get_app_skills_dir` 对 Qoder / WorkBuddy 只返回当前选中版本，这里把双版本一并纳入。
     push_unique(
         crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global).join("skills"),
     );
     push_unique(
         crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn).join("skills"),
     );
+    for edition in crate::workbuddy_config::WorkBuddyEdition::ALL {
+        push_unique(crate::workbuddy_config::data_dir_for(edition).join("skills"));
+    }
     dirs
 }
 
@@ -436,6 +449,11 @@ fn collect_managed_file_hints() -> ManagedFileHints {
     prompts.push(
         crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn).join("AGENTS.md"),
     );
+    for edition in crate::workbuddy_config::WorkBuddyEdition::ALL {
+        prompts
+            .push(crate::services::workbuddy_account::user_data_dir_for(edition).join("MEMORY.md"));
+        prompts.push(crate::workbuddy_config::data_dir_for(edition).join("MEMORY.md"));
+    }
 
     let mut mcp = vec![
         crate::agy_config::customizations_dir().join("mcp_config.json"),
@@ -444,10 +462,12 @@ fn collect_managed_file_hints() -> ManagedFileHints {
         crate::copilot_config::mcp_config_path(),
         crate::kimi_config::data_dir().join("mcp.json"),
         crate::mcode_config::data_dir().join("mcp.json"),
-        crate::workbuddy_config::data_dir().join("mcp.json"),
         crate::zcode_config::get_zcode_cli_config_path(),
         crate::config::get_claude_mcp_path(),
     ];
+    for edition in crate::workbuddy_config::WorkBuddyEdition::ALL {
+        mcp.push(crate::workbuddy_config::data_dir_for(edition).join("mcp.json"));
+    }
     if let Ok(path) = crate::omp_config::get_omp_mcp_path() {
         mcp.push(path);
     }
@@ -473,6 +493,9 @@ fn collect_managed_file_hints() -> ManagedFileHints {
     ];
     if let Ok(path) = crate::opencode_config::get_opencode_config_path() {
         builtin_config.push(path);
+    }
+    for edition in crate::workbuddy_config::WorkBuddyEdition::ALL {
+        builtin_config.push(crate::workbuddy_config::data_dir_for(edition).join("models.json"));
     }
     builtin_config.extend(crate::dsh_config::read_paths());
 
@@ -2327,7 +2350,7 @@ mod tests {
             ],
             AppType::Omp => &[SyncExtraRoot::Omp],
             AppType::Copilot => &[SyncExtraRoot::Copilot],
-            AppType::WorkBuddy => &[SyncExtraRoot::Workbuddy],
+            AppType::WorkBuddy => &[SyncExtraRoot::Workbuddy, SyncExtraRoot::WorkbuddyAi],
             AppType::Codebuddy => &[SyncExtraRoot::Codebuddy],
             AppType::ZCode => &[SyncExtraRoot::Zcode],
             AppType::Qoder => &[SyncExtraRoot::Qoder, SyncExtraRoot::QoderCn],
@@ -2429,12 +2452,14 @@ mod tests {
         let same_name_diff_root = normalize_and_validate_extra_paths(vec![
             entry(SyncExtraRoot::Claude, "hooks", true),
             entry(SyncExtraRoot::Codex, "hooks", true),
+            entry(SyncExtraRoot::Workbuddy, "hooks", true),
+            entry(SyncExtraRoot::WorkbuddyAi, "hooks", true),
             entry(SyncExtraRoot::Qoder, "hooks", true),
             entry(SyncExtraRoot::QoderCn, "hooks", true),
             entry(SyncExtraRoot::Codebuddy, "statusline.exe", true),
         ])
         .unwrap();
-        assert_eq!(same_name_diff_root.len(), 5);
+        assert_eq!(same_name_diff_root.len(), 7);
 
         assert!(normalize_and_validate_extra_paths(vec![
             entry(SyncExtraRoot::Claude, "Hooks", true),
@@ -2827,6 +2852,8 @@ mod tests {
                 entry(SyncExtraRoot::Claude, r"hooks\guard.sh", true),
                 entry(SyncExtraRoot::Codex, "rules/default.rules", true),
                 entry(SyncExtraRoot::AgyDesktop, "global_workflows", true),
+                entry(SyncExtraRoot::Workbuddy, "hooks", true),
+                entry(SyncExtraRoot::WorkbuddyAi, "hooks", false),
                 entry(SyncExtraRoot::Qoder, "statusline.exe", false),
                 entry(SyncExtraRoot::QoderCn, "rules", true),
             ])
@@ -3565,9 +3592,23 @@ mod tests {
         let qoder_cn_skills = canonical_or_normalized_path(
             &SyncExtraRoot::QoderCn.resolve_dir().unwrap().join("skills"),
         );
+        let workbuddy_dir = SyncExtraRoot::Workbuddy.resolve_dir().unwrap();
+        let workbuddy_ai_dir = SyncExtraRoot::WorkbuddyAi.resolve_dir().unwrap();
+        assert_ne!(
+            canonical_or_normalized_path(&workbuddy_dir),
+            canonical_or_normalized_path(&workbuddy_ai_dir)
+        );
+        let workbuddy_skills = canonical_or_normalized_path(&workbuddy_dir.join("skills"));
+        let workbuddy_ai_skills = canonical_or_normalized_path(&workbuddy_ai_dir.join("skills"));
         assert!(skills_dirs.iter().any(|d| paths_equal(d, &claude_skills)));
         assert!(skills_dirs.iter().any(|d| paths_equal(d, &qoder_skills)));
         assert!(skills_dirs.iter().any(|d| paths_equal(d, &qoder_cn_skills)));
+        assert!(skills_dirs
+            .iter()
+            .any(|d| paths_equal(d, &workbuddy_skills)));
+        assert!(skills_dirs
+            .iter()
+            .any(|d| paths_equal(d, &workbuddy_ai_skills)));
 
         let hints = collect_managed_file_hints().normalized();
         let claude_prompt = canonical_or_normalized_path(
@@ -3580,6 +3621,23 @@ mod tests {
             hints.classify(&claude_prompt),
             Some(SyncExtraBrowseManagedHint::Prompts)
         );
+        for wb_dir in [&workbuddy_dir, &workbuddy_ai_dir] {
+            let wb_prompt = canonical_or_normalized_path(&wb_dir.join("MEMORY.md"));
+            assert_eq!(
+                hints.classify(&wb_prompt),
+                Some(SyncExtraBrowseManagedHint::Prompts)
+            );
+            let wb_mcp = canonical_or_normalized_path(&wb_dir.join("mcp.json"));
+            assert_eq!(
+                hints.classify(&wb_mcp),
+                Some(SyncExtraBrowseManagedHint::Mcp)
+            );
+            let wb_models = canonical_or_normalized_path(&wb_dir.join("models.json"));
+            assert_eq!(
+                hints.classify(&wb_models),
+                Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+            );
+        }
         let codebuddy_mcp = canonical_or_normalized_path(
             &SyncExtraRoot::Codebuddy
                 .resolve_dir()

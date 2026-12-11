@@ -146,6 +146,7 @@ const ALL_MOCK_ROOTS: SyncExtraRootInfo[] = [
   { id: "omp", resolvedDir: "/home/user/.omp/agent" },
   { id: "copilot", resolvedDir: "/home/user/.copilot" },
   { id: "workbuddy", resolvedDir: "/home/user/.workbuddy" },
+  { id: "workbuddy_ai", resolvedDir: "/home/user/.workbuddy-ai" },
   { id: "codebuddy", resolvedDir: "/home/user/.codebuddy" },
   { id: "zcode", resolvedDir: "/home/user/.zcode" },
   { id: "qoder", resolvedDir: "/home/user/.qoder" },
@@ -284,6 +285,13 @@ describe("SyncExtraPathsSection", () => {
     expect(
       screen.getByText(
         "settings.syncExtraPaths.resolvedRoot:/home/user/.codex",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: "workbuddy_ai" } });
+    expect(
+      screen.getByText(
+        "settings.syncExtraPaths.resolvedRoot:/home/user/.workbuddy-ai",
       ),
     ).toBeInTheDocument();
 

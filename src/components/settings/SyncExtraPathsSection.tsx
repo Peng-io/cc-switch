@@ -129,6 +129,11 @@ export const SYNC_EXTRA_ROOTS = [
     labelKey: "settings.syncExtraPaths.roots.workbuddy",
   },
   {
+    id: "workbuddy_ai",
+    app: "workbuddy",
+    labelKey: "settings.syncExtraPaths.roots.workbuddyAi",
+  },
+  {
     id: "codebuddy",
     app: "codebuddy",
     labelKey: "settings.syncExtraPaths.roots.codebuddy",

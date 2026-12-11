@@ -1385,11 +1385,15 @@ fn identity(doc: &Value) -> Option<Identity> {
 /// `<数据目录>/user-<uid>-<enterpriseId，没有就是 personal>`，没登录或认不出账号时就是数据目录
 /// 本身（WorkBuddy `resolveUserDataDir` 的回落）。用户级说明 `MEMORY.md` 放在这里，换号即换文件。
 pub fn user_data_dir() -> PathBuf {
-    let edition = crate::workbuddy_config::current_edition();
+    user_data_dir_for(crate::workbuddy_config::current_edition())
+}
+
+/// 指定版本 WorkBuddy 当前账号的数据目录（`MEMORY.md` 所在目录）。
+pub(crate) fn user_data_dir_for(edition: WorkBuddyEdition) -> PathBuf {
     let paths = WorkBuddyPaths::system();
     user_data_dir_in(
         paths.for_edition(edition),
-        &crate::workbuddy_config::data_dir(),
+        &crate::workbuddy_config::data_dir_for(edition),
     )
 }
 

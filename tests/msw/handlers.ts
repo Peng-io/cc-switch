@@ -641,6 +641,7 @@ export const handlers = [
       { id: "omp", resolvedDir: "/home/user/.omp/agent" },
       { id: "copilot", resolvedDir: "/home/user/.copilot" },
       { id: "workbuddy", resolvedDir: "/home/user/.workbuddy" },
+      { id: "workbuddy_ai", resolvedDir: "/home/user/.workbuddy-ai" },
       { id: "codebuddy", resolvedDir: "/home/user/.codebuddy" },
       { id: "zcode", resolvedDir: "/home/user/.zcode" },
       { id: "qoder", resolvedDir: "/home/user/.qoder" },
