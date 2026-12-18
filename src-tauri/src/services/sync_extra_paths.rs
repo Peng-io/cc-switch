@@ -97,7 +97,7 @@ pub enum SyncExtraRoot {
     Workbuddy,
     /// WorkBuddy AI 国际版配置目录（默认 `~/.workbuddy-ai`）
     WorkbuddyAi,
-    /// CodeBuddy 配置目录（默认 `~/.codebuddy`）
+    /// CodeBuddy CLI 配置目录（默认 `~/.codebuddy`）
     Codebuddy,
     /// ZCode 配置目录（默认 `~/.zcode`）
     Zcode,
