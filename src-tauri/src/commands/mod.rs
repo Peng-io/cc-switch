@@ -20,6 +20,7 @@ mod kimi_oauth;
 mod mcp;
 mod misc;
 mod model_fetch;
+pub(crate) mod official_cards_sync;
 mod omo;
 mod omp;
 mod openclaw;
@@ -130,3 +131,7 @@ pub(crate) use misc::tool_process::{
     run_detected_tool_command_with_timeout, terminate_child_tree, AGY_CONFIG_DIR_ENV,
 };
 pub(crate) use misc::tool_version::local_tool_version;
+
+// Shared CLI policy for native runtime callers outside the commands module.
+pub(crate) use misc::tool_discovery::{agy_installation_is_runnable, CliLookupError};
+pub(crate) use misc::tool_process::{locate_cli_for_cc_switch_typed, CommandDeadline};
