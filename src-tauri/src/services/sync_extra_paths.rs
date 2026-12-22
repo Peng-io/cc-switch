@@ -19,9 +19,9 @@ use crate::app_config::AppType;
 use crate::error::AppError;
 use crate::live::floor;
 use crate::live::patch::dotenv::DotenvPatch;
-use crate::live::patch::json::{self as patch_json, JsonPatch};
+use crate::live::patch::json as patch_json;
 use crate::live::patch::toml as patch_toml;
-use crate::live::patch::{KeyPath, LivePatch};
+use crate::live::patch::LivePatch;
 use crate::services::skill::SkillService;
 use crate::services::sync_protocol::{
     io_context_localized, localized, MAX_SYNC_ARTIFACT_BYTES, REMOTE_EXTRA_ZIP,
@@ -41,6 +41,21 @@ const MAX_BROWSE_ENTRIES: usize = 500;
 
 /// 浏览单个目录时从文件系统读取的条目上限（留足排序余量同时限制内存）。
 const MAX_BROWSE_SCAN_ENTRIES: usize = 2_000;
+
+/// 单个 JSON 文件最多允许配置的字段筛选路径条数。
+const MAX_JSON_FILTER_PATHS: usize = 256;
+
+/// JSON 字段筛选路径的最大嵌套层数。
+const MAX_JSON_FILTER_DEPTH: usize = 16;
+
+/// 检查 JSON 字段树时允许读取的最大文件体积（2 MB）。
+const MAX_JSON_INSPECT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 检查 JSON 字段树时返回的最大节点总数。
+const MAX_JSON_INSPECT_NODES: usize = 1_000;
+
+/// JSON 字段字符串预览的最大字符数。
+const MAX_JSON_PREVIEW_CHARS: usize = 48;
 
 /// Windows 上正在执行的映像或瞬时句柄占用在 `rename` 时常见的错误码。
 #[cfg(any(windows, test))]
@@ -261,6 +276,25 @@ impl SyncExtraRoot {
     }
 }
 
+/// JSON 字段筛选模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncExtraJsonFilterMode {
+    /// 排除指定路径，其余非托管字段全部同步。
+    Exclude,
+    /// 仅同步指定路径中的非托管字段，其余字段保留本地。
+    Include,
+}
+
+/// 单个 JSON 文件的字段级同步筛选规则。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncExtraJsonFilter {
+    pub mode: SyncExtraJsonFilterMode,
+    /// 从 JSON 根对象出发的键路径段数组列表（例如 `["env", "API_TIMEOUT_MS"]`）。
+    pub paths: Vec<Vec<String>>,
+}
+
 /// 单条自定义同步路径配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,6 +303,49 @@ pub struct SyncExtraPathEntry {
     pub path: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_filter: Option<SyncExtraJsonFilter>,
+}
+
+/// JSON 字段树节点的值类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncExtraJsonValueKind {
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Null,
+}
+
+/// 检视单个 JSON 文件时返回的字段树节点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncExtraJsonFieldNode {
+    pub key: String,
+    pub path: Vec<String>,
+    pub value_kind: SyncExtraJsonValueKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub managed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SyncExtraJsonFieldNode>,
+}
+
+/// 检视单个 JSON 文件的字段树结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncExtraJsonInspectResult {
+    pub root: SyncExtraRoot,
+    pub path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub has_managed_fields: bool,
+    pub truncated: bool,
+    pub nodes: Vec<SyncExtraJsonFieldNode>,
 }
 
 /// 返回给前端展示的根目录信息。
@@ -1011,14 +1088,382 @@ pub fn normalize_and_validate_extra_paths(
         }
 
         existing.push((norm_path.clone(), lower_path));
+        let json_filter = normalize_and_validate_json_filter(&norm_path, entry.json_filter)?;
         normalized.push(SyncExtraPathEntry {
             root: entry.root,
             path: norm_path,
             enabled: entry.enabled,
+            json_filter,
         });
     }
 
     Ok(normalized)
+}
+
+fn is_json_relative_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+fn normalize_and_validate_json_filter(
+    norm_path: &str,
+    filter: Option<SyncExtraJsonFilter>,
+) -> Result<Option<SyncExtraJsonFilter>, AppError> {
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+
+    if !is_json_relative_path(norm_path) {
+        return Err(localized(
+            "sync.extra_paths.json_filter_non_json",
+            format!("只有 .json 文件支持字段筛选: {norm_path}"),
+            format!("Field filtering is only supported for .json files: {norm_path}"),
+        ));
+    }
+
+    if filter.paths.len() > MAX_JSON_FILTER_PATHS {
+        return Err(localized(
+            "sync.extra_paths.json_filter_too_many",
+            format!(
+                "JSON 字段筛选路径数量过多（{}），上限为 {MAX_JSON_FILTER_PATHS} 条",
+                filter.paths.len()
+            ),
+            format!(
+                "Too many JSON filter paths ({}), maximum is {MAX_JSON_FILTER_PATHS}",
+                filter.paths.len()
+            ),
+        ));
+    }
+
+    let mut validated: Vec<Vec<String>> = Vec::with_capacity(filter.paths.len());
+    for key_path in filter.paths {
+        if key_path.is_empty() {
+            return Err(localized(
+                "sync.extra_paths.json_filter_empty_path",
+                "JSON 字段筛选路径不能为空",
+                "JSON filter field path cannot be empty",
+            ));
+        }
+        if key_path.len() > MAX_JSON_FILTER_DEPTH {
+            return Err(localized(
+                "sync.extra_paths.json_filter_too_deep",
+                format!("JSON 字段筛选路径嵌套层级超过上限（{MAX_JSON_FILTER_DEPTH} 层）"),
+                format!(
+                    "JSON filter field path exceeds maximum nesting depth ({MAX_JSON_FILTER_DEPTH})"
+                ),
+            ));
+        }
+        for segment in &key_path {
+            if segment.is_empty() || segment.contains('\0') {
+                return Err(localized(
+                    "sync.extra_paths.json_filter_invalid_segment",
+                    "JSON 字段名不能为空或包含空字符",
+                    "JSON field key cannot be empty or contain NUL characters",
+                ));
+            }
+        }
+        validated.push(key_path);
+    }
+
+    // 排序后前缀一定排在更深子路径之前，单遍去重并折叠被父路径覆盖的子路径。
+    validated.sort();
+    let mut canonical: Vec<Vec<String>> = Vec::with_capacity(validated.len());
+    for key_path in validated {
+        let covered_by_prev = canonical
+            .last()
+            .is_some_and(|prev| prev.len() <= key_path.len() && key_path.starts_with(prev));
+        if !covered_by_prev {
+            canonical.push(key_path);
+        }
+    }
+
+    if canonical.is_empty() {
+        return match filter.mode {
+            SyncExtraJsonFilterMode::Exclude => Ok(None),
+            SyncExtraJsonFilterMode::Include => Err(localized(
+                "sync.extra_paths.json_filter_empty_include",
+                "仅同步模式至少需要选择一个 JSON 字段",
+                "Include mode requires at least one JSON field path",
+            )),
+        };
+    }
+
+    Ok(Some(SyncExtraJsonFilter {
+        mode: filter.mode,
+        paths: canonical,
+    }))
+}
+
+/// 检视指定根目录下的单个 `.json` 文件，返回脱敏后的字段树供前端勾选筛选。
+pub fn inspect_sync_extra_json_fields(
+    root: SyncExtraRoot,
+    path: &str,
+) -> Result<SyncExtraJsonInspectResult, AppError> {
+    let managed_configs = collect_managed_config_rules();
+    inspect_sync_extra_json_fields_with_rules(root, path, |r| r.resolve_dir(), &managed_configs)
+}
+
+fn inspect_sync_extra_json_fields_with_rules(
+    root: SyncExtraRoot,
+    raw_path: &str,
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<SyncExtraJsonInspectResult, AppError> {
+    let norm_path = normalize_and_validate_relative_path(raw_path)?;
+    if !is_json_relative_path(&norm_path) {
+        return Err(localized(
+            "sync.extra_paths.json_filter_non_json",
+            format!("只有 .json 文件支持字段筛选: {norm_path}"),
+            format!("Field filtering is only supported for .json files: {norm_path}"),
+        ));
+    }
+
+    let root_dir = resolve_root(root).map_err(|err| resolve_root_dir_error(root, err))?;
+    let target = join_relative_path(&root_dir, &norm_path);
+    let resolved_path = target.to_string_lossy().into_owned();
+
+    let normalized_configs = normalize_managed_config_rules(managed_configs);
+    let canonical_target = canonical_or_normalized_path(&target);
+    let managed_kind = find_managed_config_kind(&canonical_target, &normalized_configs)
+        .filter(|kind| is_json_managed_config_kind(*kind));
+
+    match fs::metadata(&root_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(localized(
+                "sync.extra_paths.not_a_directory",
+                format!("目标路径不是目录: {}", root_dir.display()),
+                format!("Target path is not a directory: {}", root_dir.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SyncExtraJsonInspectResult {
+                root,
+                path: norm_path,
+                resolved_path,
+                exists: false,
+                has_managed_fields: managed_kind.is_some(),
+                truncated: false,
+                nodes: Vec::new(),
+            });
+        }
+        Err(err) => return Err(AppError::io(&root_dir, err)),
+    }
+
+    if has_symlink_in_relative_chain(&root_dir, &norm_path) {
+        return Err(localized(
+            "sync.extra_paths.target_symlink",
+            format!(
+                "目标路径或其父目录包含符号链接，无法读取字段: {} / {norm_path}",
+                root.as_str()
+            ),
+            format!(
+                "Target path or parent contains a symlink: {} / {norm_path}",
+                root.as_str()
+            ),
+        ));
+    }
+
+    let canonical_root = canonical_or_normalized_path(&root_dir);
+    if !path_is_within_root(&canonical_target, &canonical_root) {
+        return Err(localized(
+            "sync.extra_paths.browse_escape_root",
+            format!("路径超出所选根目录范围: {} / {norm_path}", root.as_str()),
+            format!(
+                "Path escapes the selected root: {} / {norm_path}",
+                root.as_str()
+            ),
+        ));
+    }
+
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SyncExtraJsonInspectResult {
+                root,
+                path: norm_path,
+                resolved_path,
+                exists: false,
+                has_managed_fields: managed_kind.is_some(),
+                truncated: false,
+                nodes: Vec::new(),
+            });
+        }
+        Err(err) => return Err(AppError::io(&target, err)),
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(localized(
+            "sync.extra_paths.target_symlink",
+            format!("目标路径是符号链接，无法读取字段: {}", target.display()),
+            format!("Target path is a symlink: {}", target.display()),
+        ));
+    }
+    if meta.is_dir() {
+        return Err(json_filter_directory_error(&target));
+    }
+    if meta.len() > MAX_JSON_INSPECT_BYTES {
+        let max_mb = MAX_JSON_INSPECT_BYTES / 1024 / 1024;
+        return Err(localized(
+            "sync.extra_paths.json_inspect_too_large",
+            format!("JSON 文件过大，超过字段检视上限（{max_mb} MB）"),
+            format!("JSON file is too large to inspect fields (limit {max_mb} MB)"),
+        ));
+    }
+
+    let raw = fs::read(&target).map_err(|e| AppError::io(&target, e))?;
+    let (doc, _) = patch_json::parse(&target, Some(&raw))
+        .map_err(|e| json_config_error(&target, managed_kind.is_some(), e))?;
+    if managed_kind == Some(ManagedConfigKind::ClaudeSettingsJson) {
+        validate_claude_env_shape(&target, &doc)?;
+    }
+
+    let root_obj = doc.as_object().ok_or_else(|| {
+        json_config_shape_error(
+            &target,
+            managed_kind.is_some(),
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+
+    let mut path_buf = Vec::new();
+    let mut node_count = 0usize;
+    let mut truncated = false;
+    let nodes = build_json_field_nodes(
+        root_obj,
+        managed_kind,
+        &mut path_buf,
+        &mut node_count,
+        &mut truncated,
+    );
+
+    Ok(SyncExtraJsonInspectResult {
+        root,
+        path: norm_path,
+        resolved_path,
+        exists: true,
+        has_managed_fields: managed_kind.is_some(),
+        truncated,
+        nodes,
+    })
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const SENSITIVE_FRAGMENTS: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "api-key",
+        "auth",
+        "credential",
+        "private_key",
+        "privatekey",
+        "cookie",
+        "bearer",
+    ];
+    SENSITIVE_FRAGMENTS
+        .iter()
+        .any(|fragment| lower.contains(fragment))
+}
+
+fn build_json_value_preview(key: &str, value: &Value, managed: bool) -> Option<String> {
+    if managed {
+        return None;
+    }
+    if is_sensitive_json_key(key) && !matches!(value, Value::Object(_) | Value::Array(_)) {
+        return Some("••••••".to_string());
+    }
+    match value {
+        Value::Object(_) | Value::Array(_) => None,
+        Value::Null => Some("null".to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            if s.is_empty() {
+                return Some("\"\"".to_string());
+            }
+            let single_line: String = s
+                .chars()
+                .map(|c| {
+                    if c == '\n' || c == '\r' || c == '\t' {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let mut chars = single_line.chars();
+            let prefix: String = chars.by_ref().take(MAX_JSON_PREVIEW_CHARS).collect();
+            if chars.next().is_some() {
+                Some(format!("\"{prefix}…\""))
+            } else {
+                Some(format!("\"{prefix}\""))
+            }
+        }
+    }
+}
+
+fn build_json_field_nodes(
+    map: &Map<String, Value>,
+    managed_kind: Option<ManagedConfigKind>,
+    path_buf: &mut Vec<String>,
+    node_count: &mut usize,
+    truncated: &mut bool,
+) -> Vec<SyncExtraJsonFieldNode> {
+    let mut nodes = Vec::new();
+    for (key, value) in map {
+        if *node_count >= MAX_JSON_INSPECT_NODES {
+            *truncated = true;
+            break;
+        }
+        *node_count += 1;
+
+        path_buf.push(key.clone());
+        let managed = is_managed_json_path(managed_kind, path_buf);
+        let (value_kind, item_count, children) = match value {
+            Value::Object(child_map) => {
+                let children = if managed {
+                    Vec::new()
+                } else if path_buf.len() >= MAX_JSON_FILTER_DEPTH {
+                    if !child_map.is_empty() {
+                        *truncated = true;
+                    }
+                    Vec::new()
+                } else {
+                    build_json_field_nodes(child_map, managed_kind, path_buf, node_count, truncated)
+                };
+                (
+                    SyncExtraJsonValueKind::Object,
+                    Some(child_map.len()),
+                    children,
+                )
+            }
+            Value::Array(items) => (SyncExtraJsonValueKind::Array, Some(items.len()), Vec::new()),
+            Value::String(_) => (SyncExtraJsonValueKind::String, None, Vec::new()),
+            Value::Number(_) => (SyncExtraJsonValueKind::Number, None, Vec::new()),
+            Value::Bool(_) => (SyncExtraJsonValueKind::Boolean, None, Vec::new()),
+            Value::Null => (SyncExtraJsonValueKind::Null, None, Vec::new()),
+        };
+
+        let preview = build_json_value_preview(key, value, managed);
+        nodes.push(SyncExtraJsonFieldNode {
+            key: key.clone(),
+            path: path_buf.clone(),
+            value_kind,
+            item_count,
+            preview,
+            managed,
+            children,
+        });
+        path_buf.pop();
+    }
+    nodes
 }
 
 fn is_nested_path(a: &str, b: &str) -> bool {
@@ -1298,6 +1743,9 @@ fn zip_extra_paths_with_rules(
         );
 
         if plan.is_dir {
+            if plan.entry.json_filter.is_some() {
+                return Err(json_filter_directory_error(&plan.target));
+            }
             let mut visited = HashSet::new();
             mark_visited_dir(&plan.canonical_target, &mut visited)?;
             state.record_entry()?;
@@ -1329,6 +1777,7 @@ fn zip_extra_paths_with_rules(
                 options,
                 &mut state,
                 &normalized_configs,
+                plan.entry.json_filter.as_ref(),
             )?;
         }
     }
@@ -1469,6 +1918,7 @@ fn zip_extra_dir_recursive(
                 options,
                 state,
                 managed_configs,
+                None,
             )?;
         }
     }
@@ -1476,6 +1926,7 @@ fn zip_extra_dir_recursive(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_regular_file_to_zip(
     path: &Path,
     canonical_path: &Path,
@@ -1484,8 +1935,10 @@ fn write_regular_file_to_zip(
     options: SimpleFileOptions,
     state: &mut ZipBudgetState,
     managed_configs: &[ManagedConfigRule],
+    json_filter: Option<&SyncExtraJsonFilter>,
 ) -> Result<(), AppError> {
-    if let Some(kind) = find_managed_config_kind(canonical_path, managed_configs) {
+    let managed_kind = find_managed_config_kind(canonical_path, managed_configs);
+    if managed_kind.is_some() || json_filter.is_some() {
         let meta = fs::metadata(path).map_err(|e| AppError::io(path, e))?;
         if meta.len() > MAX_SYNC_ARTIFACT_BYTES {
             let max_mb = MAX_SYNC_ARTIFACT_BYTES / 1024 / 1024;
@@ -1496,7 +1949,7 @@ fn write_regular_file_to_zip(
             ));
         }
         let raw = fs::read(path).map_err(|e| AppError::io(path, e))?;
-        let stripped = strip_managed_config_bytes(kind, path, &raw)?;
+        let stripped = strip_file_bytes(managed_kind, json_filter, path, &raw)?;
 
         state.record_entry()?;
         state.record_bytes(stripped.len() as u64)?;
@@ -2001,6 +2454,7 @@ fn apply_staged_extra_paths_with_rules(
             &plan.target,
             &plan.canonical_target,
             &normalized_configs,
+            plan.entry.json_filter.as_ref(),
         ) {
             Ok(Some(applied)) => backup.targets.push(applied),
             Ok(None) => {}
@@ -2135,8 +2589,12 @@ fn replace_single_target(
     target: &Path,
     canonical_target: &Path,
     managed_configs: &[ManagedConfigRule],
+    json_filter: Option<&SyncExtraJsonFilter>,
 ) -> Result<Option<AppliedTargetBackup>, AppError> {
     let source_meta = fs::symlink_metadata(source).map_err(|e| AppError::io(source, e))?;
+    if source_meta.is_dir() && json_filter.is_some() {
+        return Err(json_filter_directory_error(target));
+    }
     let existing_target_meta = match fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -2156,19 +2614,24 @@ fn replace_single_target(
     };
 
     let managed_merged = if source_meta.is_file() {
-        if let Some(kind) = find_managed_config_kind(canonical_target, managed_configs) {
+        let managed_kind = find_managed_config_kind(canonical_target, managed_configs);
+        if managed_kind.is_some() || json_filter.is_some() {
             if existing_target_meta.as_ref().is_some_and(|m| m.is_dir()) {
-                return Err(localized(
-                    "sync.extra_paths.managed_config_invalid",
-                    format!(
-                        "受控配置文件目标路径是目录，已拒绝合并: {}",
-                        target.display()
-                    ),
-                    format!(
-                        "Managed config target path is a directory, refusing to merge: {}",
-                        target.display()
-                    ),
-                ));
+                return Err(if managed_kind.is_some() {
+                    localized(
+                        "sync.extra_paths.managed_config_invalid",
+                        format!(
+                            "受控配置文件目标路径是目录，已拒绝合并: {}",
+                            target.display()
+                        ),
+                        format!(
+                            "Managed config target path is a directory, refusing to merge: {}",
+                            target.display()
+                        ),
+                    )
+                } else {
+                    json_filter_directory_error(target)
+                });
             }
             let remote_bytes = fs::read(source).map_err(|e| AppError::io(source, e))?;
             let local_bytes = if existing_target_meta.is_some() {
@@ -2176,8 +2639,13 @@ fn replace_single_target(
             } else {
                 None
             };
-            let merged_bytes =
-                merge_managed_config_bytes(kind, target, local_bytes.as_deref(), &remote_bytes)?;
+            let merged_bytes = merge_file_bytes(
+                managed_kind,
+                json_filter,
+                target,
+                local_bytes.as_deref(),
+                &remote_bytes,
+            )?;
             if local_bytes.as_deref() == Some(merged_bytes.as_slice()) {
                 return Ok(None);
             }
@@ -2431,18 +2899,75 @@ fn managed_config_shape_error(path: &Path, zh: &str, en: &str) -> AppError {
     )
 }
 
-fn strip_managed_config_bytes(
-    kind: ManagedConfigKind,
+fn json_filter_directory_error(path: &Path) -> AppError {
+    localized(
+        "sync.extra_paths.json_filter_on_directory",
+        format!(
+            "JSON 字段筛选仅适用于文件，不能用于目录: {}",
+            path.display()
+        ),
+        format!(
+            "JSON field filtering applies only to files, not directories: {}",
+            path.display()
+        ),
+    )
+}
+
+fn json_config_error(path: &Path, is_managed: bool, detail: impl std::fmt::Display) -> AppError {
+    if is_managed {
+        managed_config_error(path, detail)
+    } else {
+        localized(
+            "sync.extra_paths.json_filter_invalid",
+            format!("无法处理 JSON 筛选文件 {}: {detail}", path.display()),
+            format!(
+                "Failed to process JSON filtered file {}: {detail}",
+                path.display()
+            ),
+        )
+    }
+}
+
+fn json_config_shape_error(path: &Path, is_managed: bool, zh: &str, en: &str) -> AppError {
+    if is_managed {
+        managed_config_shape_error(path, zh, en)
+    } else {
+        localized(
+            "sync.extra_paths.json_filter_invalid",
+            format!("无法处理 JSON 筛选文件 {}: {zh}", path.display()),
+            format!(
+                "Failed to process JSON filtered file {}: {en}",
+                path.display()
+            ),
+        )
+    }
+}
+
+fn is_json_managed_config_kind(kind: ManagedConfigKind) -> bool {
+    matches!(
+        kind,
+        ManagedConfigKind::ClaudeSettingsJson
+            | ManagedConfigKind::GeminiSettingsJson
+            | ManagedConfigKind::AgyConfigJson
+    )
+}
+
+fn strip_file_bytes(
+    managed_kind: Option<ManagedConfigKind>,
+    json_filter: Option<&SyncExtraJsonFilter>,
     path: &Path,
     raw: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    match kind {
-        ManagedConfigKind::ClaudeSettingsJson => strip_claude_settings_json(path, raw),
-        ManagedConfigKind::CodexConfigToml => strip_codex_config_toml(path, raw),
-        ManagedConfigKind::GeminiSettingsJson => strip_gemini_settings_json(path, raw),
-        ManagedConfigKind::GeminiDotenv => strip_gemini_dotenv(path, raw),
-        ManagedConfigKind::GrokConfigToml => strip_grok_config_toml(path, raw),
-        ManagedConfigKind::AgyConfigJson => strip_agy_config_json(path, raw),
+    match managed_kind {
+        Some(
+            kind @ (ManagedConfigKind::ClaudeSettingsJson
+            | ManagedConfigKind::GeminiSettingsJson
+            | ManagedConfigKind::AgyConfigJson),
+        ) => strip_json_config_bytes(Some(kind), json_filter, path, raw),
+        Some(ManagedConfigKind::CodexConfigToml) => strip_codex_config_toml(path, raw),
+        Some(ManagedConfigKind::GeminiDotenv) => strip_gemini_dotenv(path, raw),
+        Some(ManagedConfigKind::GrokConfigToml) => strip_grok_config_toml(path, raw),
+        None => strip_json_config_bytes(None, json_filter, path, raw),
     }
 }
 
@@ -2452,21 +2977,32 @@ fn merge_managed_config_bytes(
     local_bytes: Option<&[u8]>,
     remote_bytes: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    match kind {
-        ManagedConfigKind::ClaudeSettingsJson => {
-            merge_claude_settings_json(path, local_bytes, remote_bytes)
-        }
-        ManagedConfigKind::CodexConfigToml => {
+    merge_file_bytes(Some(kind), None, path, local_bytes, remote_bytes)
+}
+
+fn merge_file_bytes(
+    managed_kind: Option<ManagedConfigKind>,
+    json_filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    match managed_kind {
+        Some(
+            kind @ (ManagedConfigKind::ClaudeSettingsJson
+            | ManagedConfigKind::GeminiSettingsJson
+            | ManagedConfigKind::AgyConfigJson),
+        ) => merge_json_config_bytes(Some(kind), json_filter, path, local_bytes, remote_bytes),
+        Some(ManagedConfigKind::CodexConfigToml) => {
             merge_codex_config_toml(path, local_bytes, remote_bytes)
         }
-        ManagedConfigKind::GeminiSettingsJson => {
-            merge_gemini_settings_json(path, local_bytes, remote_bytes)
+        Some(ManagedConfigKind::GeminiDotenv) => {
+            merge_gemini_dotenv(path, local_bytes, remote_bytes)
         }
-        ManagedConfigKind::GeminiDotenv => merge_gemini_dotenv(path, local_bytes, remote_bytes),
-        ManagedConfigKind::GrokConfigToml => {
+        Some(ManagedConfigKind::GrokConfigToml) => {
             merge_grok_config_toml(path, local_bytes, remote_bytes)
         }
-        ManagedConfigKind::AgyConfigJson => merge_agy_config_json(path, local_bytes, remote_bytes),
+        None => merge_json_config_bytes(None, json_filter, path, local_bytes, remote_bytes),
     }
 }
 
@@ -2486,9 +3022,11 @@ fn serialize_json_preserving_local_style(
     doc: &Value,
     local_bytes: Option<&[u8]>,
     local_style: &patch_json::JsonStyle,
+    is_managed: bool,
 ) -> Result<Vec<u8>, AppError> {
     if has_non_whitespace_bytes(local_bytes) {
-        patch_json::serialize(path, doc, local_style).map_err(|e| managed_config_error(path, e))
+        patch_json::serialize(path, doc, local_style)
+            .map_err(|e| json_config_error(path, is_managed, e))
     } else {
         serialize_pretty_json_deterministic(doc)
     }
@@ -2500,6 +3038,126 @@ fn is_claude_managed_top(key: &str) -> bool {
 
 fn is_claude_managed_env(key: &str) -> bool {
     floor::claude_floor_env(key) || floor::claude_exclusive_env(key)
+}
+
+fn is_agy_managed_top(key: &str) -> bool {
+    floor::agy_floor_top(key) || floor::AGY_EXCLUSIVE_TOP.contains(&key)
+}
+
+fn is_claude_env_root(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
+    kind == Some(ManagedConfigKind::ClaudeSettingsJson) && path.len() == 1 && path[0] == "env"
+}
+
+fn is_managed_json_path(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    match kind {
+        Some(ManagedConfigKind::ClaudeSettingsJson) => {
+            if first == "env" {
+                rest.first().is_some_and(|key| is_claude_managed_env(key))
+            } else {
+                is_claude_managed_top(first)
+            }
+        }
+        Some(ManagedConfigKind::GeminiSettingsJson) => {
+            floor::GEMINI_FLOOR_SETTINGS.iter().any(|managed| {
+                path.len() >= managed.len()
+                    && managed
+                        .iter()
+                        .enumerate()
+                        .all(|(index, segment)| path[index] == *segment)
+            })
+        }
+        Some(ManagedConfigKind::AgyConfigJson) => is_agy_managed_top(first),
+        _ => false,
+    }
+}
+
+fn has_managed_json_descendant(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
+    match kind {
+        Some(ManagedConfigKind::ClaudeSettingsJson) => path.len() == 1 && path[0] == "env",
+        Some(ManagedConfigKind::GeminiSettingsJson) => {
+            floor::GEMINI_FLOOR_SETTINGS.iter().any(|managed| {
+                path.len() < managed.len()
+                    && path
+                        .iter()
+                        .enumerate()
+                        .all(|(index, segment)| managed[index] == segment.as_str())
+            })
+        }
+        _ => false,
+    }
+}
+
+fn json_path_matches_any_prefix(path: &[String], rules: &[Vec<String>]) -> bool {
+    rules
+        .iter()
+        .any(|rule| path.len() >= rule.len() && path[..rule.len()] == rule[..])
+}
+
+fn json_path_is_strict_ancestor_of_any(path: &[String], rules: &[Vec<String>]) -> bool {
+    rules
+        .iter()
+        .any(|rule| path.len() < rule.len() && rule[..path.len()] == path[..])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonSyncScope {
+    SyncAll,
+    KeepLocal,
+    Mixed,
+}
+
+/// 统一计算某 JSON 路径的同步归属：受控托管字段优先级始终高于用户筛选规则。
+fn classify_json_scope(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &[String],
+) -> JsonSyncScope {
+    if is_managed_json_path(kind, path) {
+        return JsonSyncScope::KeepLocal;
+    }
+
+    let user_scope = match filter {
+        None => JsonSyncScope::SyncAll,
+        Some(SyncExtraJsonFilter {
+            mode: SyncExtraJsonFilterMode::Exclude,
+            paths,
+        }) => {
+            if json_path_matches_any_prefix(path, paths) {
+                JsonSyncScope::KeepLocal
+            } else if json_path_is_strict_ancestor_of_any(path, paths) {
+                JsonSyncScope::Mixed
+            } else {
+                JsonSyncScope::SyncAll
+            }
+        }
+        Some(SyncExtraJsonFilter {
+            mode: SyncExtraJsonFilterMode::Include,
+            paths,
+        }) => {
+            if json_path_matches_any_prefix(path, paths) {
+                JsonSyncScope::SyncAll
+            } else if json_path_is_strict_ancestor_of_any(path, paths) {
+                JsonSyncScope::Mixed
+            } else {
+                JsonSyncScope::KeepLocal
+            }
+        }
+    };
+
+    match user_scope {
+        JsonSyncScope::KeepLocal => JsonSyncScope::KeepLocal,
+        JsonSyncScope::Mixed => JsonSyncScope::Mixed,
+        JsonSyncScope::SyncAll => {
+            if has_managed_json_descendant(kind, path) {
+                JsonSyncScope::Mixed
+            } else {
+                JsonSyncScope::SyncAll
+            }
+        }
+    }
 }
 
 fn validate_claude_env_shape(path: &Path, doc: &Value) -> Result<(), AppError> {
@@ -2515,288 +3173,363 @@ fn validate_claude_env_shape(path: &Path, doc: &Value) -> Result<(), AppError> {
     Ok(())
 }
 
-fn strip_claude_settings_json(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
-    let (mut doc, _) =
-        patch_json::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
-    validate_claude_env_shape(path, &doc)?;
+fn strip_json_map(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    map: &mut Map<String, Value>,
+    path_buf: &mut Vec<String>,
+) {
+    let keys: Vec<String> = map.keys().cloned().collect();
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
 
-    if let Some(root) = doc.as_object_mut() {
-        let managed_top: Vec<String> = root
-            .keys()
-            .filter(|key| is_claude_managed_top(key))
-            .cloned()
-            .collect();
-        for key in managed_top {
-            root.shift_remove(&key);
-        }
-
-        let remove_env = match root.get_mut("env") {
-            Some(Value::Object(env_map)) => {
-                let managed_env: Vec<String> = env_map
-                    .keys()
-                    .filter(|key| is_claude_managed_env(key))
-                    .cloned()
-                    .collect();
-                for key in managed_env {
-                    env_map.shift_remove(&key);
-                }
-                env_map.is_empty()
+    for key in keys {
+        path_buf.push(key.clone());
+        match classify_json_scope(kind, filter, path_buf) {
+            JsonSyncScope::SyncAll => {}
+            JsonSyncScope::KeepLocal => {
+                map.shift_remove(&key);
             }
-            Some(Value::Null) => true,
-            _ => false,
-        };
-        if remove_env {
-            root.shift_remove("env");
-        }
-    }
-
-    serialize_pretty_json_deterministic(&doc)
-}
-
-fn merge_claude_settings_json(
-    path: &Path,
-    local_bytes: Option<&[u8]>,
-    remote_bytes: &[u8],
-) -> Result<Vec<u8>, AppError> {
-    let (mut local_doc, local_style) =
-        patch_json::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
-    let (remote_doc, _) =
-        patch_json::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
-    validate_claude_env_shape(path, &local_doc)?;
-    validate_claude_env_shape(path, &remote_doc)?;
-
-    let remote_root = remote_doc.as_object().ok_or_else(|| {
-        managed_config_shape_error(
-            path,
-            "顶层必须是 JSON 对象",
-            "top-level value must be a JSON object",
-        )
-    })?;
-    let local_root = local_doc.as_object_mut().ok_or_else(|| {
-        managed_config_shape_error(
-            path,
-            "顶层必须是 JSON 对象",
-            "top-level value must be a JSON object",
-        )
-    })?;
-
-    let remote_top_user: Vec<(String, Value)> = remote_root
-        .iter()
-        .filter(|(key, _)| key.as_str() != "env" && !is_claude_managed_top(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let remote_top_keys: HashSet<&str> = remote_top_user
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .collect();
-
-    let obsolete_top: Vec<String> = local_root
-        .keys()
-        .filter(|key| {
-            key.as_str() != "env"
-                && !is_claude_managed_top(key)
-                && !remote_top_keys.contains(key.as_str())
-        })
-        .cloned()
-        .collect();
-    for key in obsolete_top {
-        local_root.shift_remove(&key);
-    }
-    for (key, value) in remote_top_user {
-        match local_root.get_mut(&key) {
-            Some(slot) => *slot = value,
-            None => {
-                local_root.insert(key, value);
-            }
-        }
-    }
-
-    let remote_env_user: Vec<(String, Value)> = remote_root
-        .get("env")
-        .and_then(Value::as_object)
-        .map(|env_map| {
-            env_map
-                .iter()
-                .filter(|(key, _)| !is_claude_managed_env(key))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let remote_env_keys: HashSet<&str> = remote_env_user
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .collect();
-
-    if let Some(Value::Object(local_env)) = local_root.get_mut("env") {
-        let obsolete_env: Vec<String> = local_env
-            .keys()
-            .filter(|key| !is_claude_managed_env(key) && !remote_env_keys.contains(key.as_str()))
-            .cloned()
-            .collect();
-        for key in obsolete_env {
-            local_env.shift_remove(&key);
-        }
-        for (key, value) in remote_env_user {
-            match local_env.get_mut(&key) {
-                Some(slot) => *slot = value,
-                None => {
-                    local_env.insert(key, value);
+            JsonSyncScope::Mixed => {
+                let remove_key = match map.get_mut(&key) {
+                    Some(Value::Object(child_map)) => {
+                        let was_empty = child_map.is_empty();
+                        strip_json_map(kind, filter, child_map, path_buf);
+                        if child_map.is_empty() {
+                            !was_empty || is_include || is_claude_env_root(kind, path_buf)
+                        } else {
+                            false
+                        }
+                    }
+                    Some(Value::Null) => true,
+                    Some(_) => is_include || has_managed_json_descendant(kind, path_buf),
+                    None => false,
+                };
+                if remove_key {
+                    map.shift_remove(&key);
                 }
             }
         }
-        if local_env.is_empty() {
-            local_root.shift_remove("env");
-        }
-    } else if !remote_env_user.is_empty() {
-        let mut new_env = Map::new();
-        for (key, value) in remote_env_user {
-            new_env.insert(key, value);
-        }
-        local_root.insert("env".to_string(), Value::Object(new_env));
-    } else if local_root.get("env").is_some_and(Value::is_null) {
-        local_root.shift_remove("env");
+        path_buf.pop();
     }
-
-    serialize_json_preserving_local_style(path, &local_doc, local_bytes, &local_style)
 }
 
-fn is_agy_managed_top(key: &str) -> bool {
-    floor::agy_floor_top(key) || floor::AGY_EXCLUSIVE_TOP.contains(&key)
-}
-
-fn strip_agy_config_json(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
-    let (mut doc, _) =
-        patch_json::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
-    if let Some(root) = doc.as_object_mut() {
-        let managed: Vec<String> = root
-            .keys()
-            .filter(|key| is_agy_managed_top(key))
-            .cloned()
-            .collect();
-        for key in managed {
-            root.shift_remove(&key);
-        }
-    }
-    serialize_pretty_json_deterministic(&doc)
-}
-
-fn merge_agy_config_json(
-    path: &Path,
-    local_bytes: Option<&[u8]>,
-    remote_bytes: &[u8],
-) -> Result<Vec<u8>, AppError> {
-    let (mut local_doc, local_style) =
-        patch_json::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
-    let (remote_doc, _) =
-        patch_json::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
-
-    let remote_root = remote_doc.as_object().ok_or_else(|| {
-        managed_config_shape_error(
-            path,
-            "顶层必须是 JSON 对象",
-            "top-level value must be a JSON object",
-        )
-    })?;
-    let local_root = local_doc.as_object_mut().ok_or_else(|| {
-        managed_config_shape_error(
-            path,
-            "顶层必须是 JSON 对象",
-            "top-level value must be a JSON object",
-        )
-    })?;
-
-    let remote_user: Vec<(String, Value)> = remote_root
-        .iter()
-        .filter(|(key, _)| !is_agy_managed_top(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let remote_keys: HashSet<&str> = remote_user.iter().map(|(key, _)| key.as_str()).collect();
-
-    let obsolete: Vec<String> = local_root
-        .keys()
-        .filter(|key| !is_agy_managed_top(key) && !remote_keys.contains(key.as_str()))
-        .cloned()
-        .collect();
-    for key in obsolete {
-        local_root.shift_remove(&key);
-    }
-    for (key, value) in remote_user {
-        match local_root.get_mut(&key) {
-            Some(slot) => *slot = value,
-            None => {
-                local_root.insert(key, value);
-            }
-        }
-    }
-
-    serialize_json_preserving_local_style(path, &local_doc, local_bytes, &local_style)
-}
-
-fn extract_json_nested_path(doc: &Value, segments: &[&str]) -> Option<Value> {
-    segments
-        .iter()
-        .try_fold(doc, |current, segment| current.get(*segment))
-        .cloned()
-}
-
-fn remove_json_nested_path(doc: &mut Value, segments: &[&str]) -> bool {
-    let Some((first, rest)) = segments.split_first() else {
-        return false;
-    };
-    let Some(map) = doc.as_object_mut() else {
-        return false;
-    };
-    if rest.is_empty() {
-        map.shift_remove(*first).is_some()
-    } else if let Some(child) = map.get_mut(*first) {
-        let removed = remove_json_nested_path(child, rest);
-        if removed && child.as_object().is_some_and(Map::is_empty) {
-            map.shift_remove(*first);
-        }
-        removed
+fn build_stripped_remote_object(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    remote_obj: &Map<String, Value>,
+    path_buf: &mut Vec<String>,
+) -> Option<Map<String, Value>> {
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+    let was_empty = remote_obj.is_empty();
+    let mut cloned = remote_obj.clone();
+    strip_json_map(kind, filter, &mut cloned, path_buf);
+    if cloned.is_empty() && (!was_empty || is_include || is_claude_env_root(kind, path_buf)) {
+        None
     } else {
-        false
+        Some(cloned)
     }
 }
 
-fn strip_gemini_settings_json(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
-    let (mut doc, _) =
-        patch_json::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
-    for segments in floor::GEMINI_FLOOR_SETTINGS {
-        remove_json_nested_path(&mut doc, segments);
+fn object_has_keep_local_content(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    map: &Map<String, Value>,
+    path_buf: &mut Vec<String>,
+) -> bool {
+    for (key, value) in map {
+        path_buf.push(key.clone());
+        let has_protected = match classify_json_scope(kind, filter, path_buf) {
+            JsonSyncScope::KeepLocal => true,
+            JsonSyncScope::SyncAll => false,
+            JsonSyncScope::Mixed => match value {
+                Value::Object(child) => {
+                    object_has_keep_local_content(kind, filter, child, path_buf)
+                }
+                _ => false,
+            },
+        };
+        path_buf.pop();
+        if has_protected {
+            return true;
+        }
     }
+    false
+}
+
+enum MixedLocalAction {
+    Keep,
+    Remove,
+    Replace(Value),
+}
+
+fn merge_json_map(
+    file_path: &Path,
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    local_map: &mut Map<String, Value>,
+    remote_map: &Map<String, Value>,
+    path_buf: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+    let local_keys: Vec<String> = local_map.keys().cloned().collect();
+    let original_local_keys: HashSet<String> = local_keys.iter().cloned().collect();
+
+    for key in local_keys {
+        path_buf.push(key.clone());
+        match classify_json_scope(kind, filter, path_buf) {
+            JsonSyncScope::KeepLocal => {}
+            JsonSyncScope::SyncAll => match remote_map.get(&key) {
+                Some(remote_val) => {
+                    if let Some(slot) = local_map.get_mut(&key) {
+                        *slot = remote_val.clone();
+                    }
+                }
+                None => {
+                    local_map.shift_remove(&key);
+                }
+            },
+            JsonSyncScope::Mixed => {
+                let remote_val = remote_map.get(&key);
+                let action = match (local_map.get_mut(&key), remote_val) {
+                    (Some(Value::Object(local_child)), Some(Value::Object(remote_child))) => {
+                        let remote_was_empty = remote_child.is_empty();
+                        merge_json_map(
+                            file_path,
+                            kind,
+                            filter,
+                            local_child,
+                            remote_child,
+                            path_buf,
+                        )?;
+                        if local_child.is_empty()
+                            && (!remote_was_empty
+                                || is_include
+                                || is_claude_env_root(kind, path_buf))
+                        {
+                            MixedLocalAction::Remove
+                        } else {
+                            MixedLocalAction::Keep
+                        }
+                    }
+                    (Some(Value::Object(local_child)), None) => {
+                        let empty_remote = Map::new();
+                        merge_json_map(
+                            file_path,
+                            kind,
+                            filter,
+                            local_child,
+                            &empty_remote,
+                            path_buf,
+                        )?;
+                        if local_child.is_empty() {
+                            MixedLocalAction::Remove
+                        } else {
+                            MixedLocalAction::Keep
+                        }
+                    }
+                    (Some(Value::Object(local_child)), Some(remote_non_obj)) => {
+                        if is_include || remote_non_obj.is_null() {
+                            let empty_remote = Map::new();
+                            merge_json_map(
+                                file_path,
+                                kind,
+                                filter,
+                                local_child,
+                                &empty_remote,
+                                path_buf,
+                            )?;
+                            if local_child.is_empty() {
+                                MixedLocalAction::Remove
+                            } else {
+                                MixedLocalAction::Keep
+                            }
+                        } else if object_has_keep_local_content(kind, filter, local_child, path_buf)
+                        {
+                            let joined = path_buf.join(".");
+                            return Err(json_config_shape_error(
+                                file_path,
+                                kind.is_some(),
+                                &format!(
+                                    "远端字段 {joined} 不是 JSON 对象，无法保留本地受保护子字段"
+                                ),
+                                &format!(
+                                    "remote field {joined} is not a JSON object and would overwrite protected local subkeys"
+                                ),
+                            ));
+                        } else {
+                            MixedLocalAction::Replace(remote_non_obj.clone())
+                        }
+                    }
+                    (Some(Value::Null), Some(Value::Object(remote_child))) => {
+                        match build_stripped_remote_object(kind, filter, remote_child, path_buf) {
+                            Some(obj) => MixedLocalAction::Replace(Value::Object(obj)),
+                            None => MixedLocalAction::Remove,
+                        }
+                    }
+                    (Some(Value::Null), None) => MixedLocalAction::Remove,
+                    (Some(Value::Null), Some(remote_non_obj)) => {
+                        if is_include || remote_non_obj.is_null() {
+                            MixedLocalAction::Remove
+                        } else {
+                            MixedLocalAction::Replace(remote_non_obj.clone())
+                        }
+                    }
+                    (Some(_local_non_obj), Some(Value::Object(remote_child))) => {
+                        let stripped =
+                            build_stripped_remote_object(kind, filter, remote_child, path_buf);
+                        if is_include {
+                            if stripped.is_some() {
+                                let joined = path_buf.join(".");
+                                return Err(json_config_shape_error(
+                                    file_path,
+                                    kind.is_some(),
+                                    &format!(
+                                        "本地字段 {joined} 不是 JSON 对象，无法合并选中的嵌套字段"
+                                    ),
+                                    &format!(
+                                        "local field {joined} is not a JSON object and cannot merge included nested fields"
+                                    ),
+                                ));
+                            }
+                            MixedLocalAction::Keep
+                        } else {
+                            match stripped {
+                                Some(obj) => MixedLocalAction::Replace(Value::Object(obj)),
+                                None => MixedLocalAction::Remove,
+                            }
+                        }
+                    }
+                    (Some(_local_non_obj), None) => {
+                        if is_include {
+                            MixedLocalAction::Keep
+                        } else {
+                            MixedLocalAction::Remove
+                        }
+                    }
+                    (Some(_local_non_obj), Some(remote_non_obj)) => {
+                        if is_include {
+                            MixedLocalAction::Keep
+                        } else if remote_non_obj.is_null() {
+                            MixedLocalAction::Remove
+                        } else {
+                            MixedLocalAction::Replace(remote_non_obj.clone())
+                        }
+                    }
+                    (None, _) => MixedLocalAction::Keep,
+                };
+                match action {
+                    MixedLocalAction::Keep => {}
+                    MixedLocalAction::Remove => {
+                        local_map.shift_remove(&key);
+                    }
+                    MixedLocalAction::Replace(value) => {
+                        local_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        path_buf.pop();
+    }
+
+    for (key, remote_val) in remote_map {
+        if original_local_keys.contains(key) {
+            continue;
+        }
+        path_buf.push(key.clone());
+        match classify_json_scope(kind, filter, path_buf) {
+            JsonSyncScope::KeepLocal => {}
+            JsonSyncScope::SyncAll => {
+                local_map.insert(key.clone(), remote_val.clone());
+            }
+            JsonSyncScope::Mixed => match remote_val {
+                Value::Object(remote_child) => {
+                    if let Some(obj) =
+                        build_stripped_remote_object(kind, filter, remote_child, path_buf)
+                    {
+                        local_map.insert(key.clone(), Value::Object(obj));
+                    }
+                }
+                Value::Null => {}
+                other => {
+                    if !is_include && !has_managed_json_descendant(kind, path_buf) {
+                        local_map.insert(key.clone(), other.clone());
+                    }
+                }
+            },
+        }
+        path_buf.pop();
+    }
+
+    Ok(())
+}
+
+fn strip_json_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    raw: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let (mut doc, _) = patch_json::parse(path, Some(raw))
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    if kind == Some(ManagedConfigKind::ClaudeSettingsJson) {
+        validate_claude_env_shape(path, &doc)?;
+    }
+    let root = doc.as_object_mut().ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            kind.is_some(),
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+
+    let mut path_buf = Vec::new();
+    strip_json_map(kind, filter, root, &mut path_buf);
     serialize_pretty_json_deterministic(&doc)
 }
 
-fn merge_gemini_settings_json(
+fn merge_json_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
     path: &Path,
     local_bytes: Option<&[u8]>,
     remote_bytes: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    let (local_doc, local_style) =
-        patch_json::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
-    let (mut merged, _) =
-        patch_json::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
-
-    let mut preserved = Vec::new();
-    for segments in floor::GEMINI_FLOOR_SETTINGS {
-        if let Some(value) = extract_json_nested_path(&local_doc, segments) {
-            preserved.push((KeyPath::new(segments), value));
-        }
-        remove_json_nested_path(&mut merged, segments);
+    let (mut local_doc, local_style) = patch_json::parse(path, local_bytes)
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let (remote_doc, _) = patch_json::parse(path, Some(remote_bytes))
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    if kind == Some(ManagedConfigKind::ClaudeSettingsJson) {
+        validate_claude_env_shape(path, &local_doc)?;
+        validate_claude_env_shape(path, &remote_doc)?;
     }
 
-    if !preserved.is_empty() {
-        let patch = JsonPatch {
-            set: preserved,
-            ..JsonPatch::default()
-        };
-        patch
-            .apply_to(path, &mut merged)
-            .map_err(|e| managed_config_error(path, e))?;
-    }
+    let remote_root = remote_doc.as_object().ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            kind.is_some(),
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+    let local_root = local_doc.as_object_mut().ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            kind.is_some(),
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
 
-    serialize_json_preserving_local_style(path, &merged, local_bytes, &local_style)
+    let mut path_buf = Vec::new();
+    merge_json_map(path, kind, filter, local_root, remote_root, &mut path_buf)?;
+    serialize_json_preserving_local_style(
+        path,
+        &local_doc,
+        local_bytes,
+        &local_style,
+        kind.is_some(),
+    )
 }
 
 fn parse_dotenv_key(raw: &str) -> Option<&str> {
@@ -3332,6 +4065,28 @@ mod tests {
             root,
             path: path.to_string(),
             enabled,
+            json_filter: None,
+        }
+    }
+
+    fn entry_with_filter(
+        root: SyncExtraRoot,
+        path: &str,
+        enabled: bool,
+        mode: SyncExtraJsonFilterMode,
+        paths: &[&[&str]],
+    ) -> SyncExtraPathEntry {
+        SyncExtraPathEntry {
+            root,
+            path: path.to_string(),
+            enabled,
+            json_filter: Some(SyncExtraJsonFilter {
+                mode,
+                paths: paths
+                    .iter()
+                    .map(|segments| segments.iter().map(|s| (*s).to_string()).collect())
+                    .collect(),
+            }),
         }
     }
 
@@ -5414,5 +6169,776 @@ api_key = "PROXY_MANAGED"
         )
         .is_err());
         assert_eq!(fs::read_to_string(&dst_settings).unwrap(), broken_dst);
+    }
+
+    #[test]
+    fn json_filter_validation_normalizes_and_rejects_invalid_inputs() {
+        // 1. 排除模式空路径归一为 None
+        let empty_exclude = normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[],
+        )])
+        .unwrap();
+        assert_eq!(empty_exclude[0].json_filter, None);
+
+        // 2. 仅同步模式空路径被拒绝
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Include,
+            &[],
+        )])
+        .is_err());
+
+        // 3. 非 .json 文件不允许配置字段筛选
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::Codex,
+            "config.toml",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["model"]],
+        )])
+        .is_err());
+
+        // 4. 空路径、空段、含 NUL、超过深度和数量上限均拒绝
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&[]],
+        )])
+        .is_err());
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["env", ""]],
+        )])
+        .is_err());
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["bad\0key"]],
+        )])
+        .is_err());
+        let too_deep_entry = SyncExtraPathEntry {
+            root: SyncExtraRoot::AgyCli,
+            path: "settings.json".to_string(),
+            enabled: true,
+            json_filter: Some(SyncExtraJsonFilter {
+                mode: SyncExtraJsonFilterMode::Exclude,
+                paths: vec![vec!["a".to_string(); MAX_JSON_FILTER_DEPTH + 1]],
+            }),
+        };
+        assert!(normalize_and_validate_extra_paths(vec![too_deep_entry]).is_err());
+        let too_many_entry = SyncExtraPathEntry {
+            root: SyncExtraRoot::AgyCli,
+            path: "settings.json".to_string(),
+            enabled: true,
+            json_filter: Some(SyncExtraJsonFilter {
+                mode: SyncExtraJsonFilterMode::Exclude,
+                paths: (0..=MAX_JSON_FILTER_PATHS)
+                    .map(|i| vec![format!("k{i}")])
+                    .collect(),
+            }),
+        };
+        assert!(normalize_and_validate_extra_paths(vec![too_many_entry]).is_err());
+
+        // 5. 排序去重并折叠被父路径覆盖的子路径，保留键名原始大小写与含点号键
+        let normalized = normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::Claude,
+            "settings.JSON",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[
+                &["env", "USE_BUILTIN_RIPGREP"],
+                &["env"],
+                &["trustedWorkspaces"],
+                &["trustedWorkspaces"],
+                &["modelSettings", "deepseek-v4.5"],
+            ],
+        )])
+        .unwrap();
+        let filter = normalized[0].json_filter.as_ref().unwrap();
+        assert_eq!(filter.mode, SyncExtraJsonFilterMode::Exclude);
+        assert_eq!(
+            filter.paths,
+            vec![
+                vec!["env".to_string()],
+                vec!["modelSettings".to_string(), "deepseek-v4.5".to_string()],
+                vec!["trustedWorkspaces".to_string()],
+            ]
+        );
+
+        // 6. 旧格式 JSON（不含 jsonFilter）反序列化向后兼容，数据库存取保留 jsonFilter
+        let legacy: SyncExtraPathEntry =
+            serde_json::from_str(r#"{"root":"agy_cli","path":"settings.json","enabled":true}"#)
+                .unwrap();
+        assert_eq!(legacy.json_filter, None);
+
+        let db = crate::database::Database::memory().unwrap();
+        let saved = db.set_sync_extra_paths(normalized.clone()).unwrap();
+        assert_eq!(saved, normalized);
+        assert_eq!(db.get_sync_extra_paths().unwrap(), normalized);
+    }
+
+    #[test]
+    fn json_filter_exclude_nested_keys_preserves_local_and_syncs_deletions() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_agy = src_tmp.path().join("antigravity-cli");
+        let dst_agy = dst_tmp.path().join("antigravity-cli");
+        fs::create_dir_all(&src_agy).unwrap();
+        fs::create_dir_all(&dst_agy).unwrap();
+
+        let src_settings = src_agy.join("settings.json");
+        let dst_settings = dst_agy.join("settings.json");
+        fs::write(
+            &src_settings,
+            r#"{
+  "model": "Gemini Pro",
+  "copyOnSelect": true,
+  "trustedWorkspaces": ["D:\\source-only"],
+  "permissions": {
+    "allow": ["mcp(a)"],
+    "localOnly": ["source-secret-rule"]
+  },
+  "modelSettings": {
+    "deepseek-v4.5": { "autoCompactWindow": 999999 },
+    "shared-model": { "autoCompactWindow": 400000 }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let entries = vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[
+                &["trustedWorkspaces"],
+                &["permissions", "localOnly"],
+                &["modelSettings", "deepseek-v4.5"],
+            ],
+        )];
+
+        let zip_path = src_tmp.path().join("extra.zip");
+        assert!(
+            zip_extra_paths_with_rules(&entries, &zip_path, |_| Ok(src_agy.clone()), &[], &[],)
+                .unwrap()
+        );
+
+        // 验证云端归档中不包含任何被排除字段
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::AgyCli, "settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived.get("trustedWorkspaces").is_none());
+        assert!(archived["permissions"].get("localOnly").is_none());
+        assert!(archived["modelSettings"].get("deepseek-v4.5").is_none());
+        assert_eq!(archived["model"], "Gemini Pro");
+        assert_eq!(archived["permissions"]["allow"][0], "mcp(a)");
+        assert_eq!(
+            archived["modelSettings"]["shared-model"]["autoCompactWindow"],
+            400000
+        );
+
+        // 目标机使用 BOM + CRLF + 4 空格缩进，且包含待保留的排除键与待同步删除的旧键
+        let dst_initial = "\u{feff}{\r\n    \"model\": \"Old Model\",\r\n    \"legacyFlag\": true,\r\n    \"trustedWorkspaces\": [\r\n        \"C:\\\\dst-workspace\"\r\n    ],\r\n    \"permissions\": {\r\n        \"allow\": [\r\n            \"mcp(old)\"\r\n        ],\r\n        \"oldAllow\": true,\r\n        \"localOnly\": [\r\n            \"dst-local-rule\"\r\n        ]\r\n    },\r\n    \"modelSettings\": {\r\n        \"deepseek-v4.5\": {\r\n            \"autoCompactWindow\": 123456\r\n        }\r\n    }\r\n}\r\n";
+        fs::write(&dst_settings, dst_initial).unwrap();
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_agy.clone()),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        backup.commit();
+
+        let merged_raw = fs::read_to_string(&dst_settings).unwrap();
+        assert!(merged_raw.starts_with('\u{feff}'));
+        assert!(merged_raw.contains("\r\n    \"model\""));
+
+        let merged: Value =
+            serde_json::from_str(merged_raw.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(merged["model"], "Gemini Pro");
+        assert_eq!(merged["copyOnSelect"], true);
+        assert!(merged.get("legacyFlag").is_none());
+        assert_eq!(merged["trustedWorkspaces"][0], "C:\\dst-workspace");
+        assert_eq!(merged["permissions"]["allow"][0], "mcp(a)");
+        assert!(merged["permissions"].get("oldAllow").is_none());
+        assert_eq!(merged["permissions"]["localOnly"][0], "dst-local-rule");
+        assert_eq!(
+            merged["modelSettings"]["deepseek-v4.5"]["autoCompactWindow"],
+            123456
+        );
+        assert_eq!(
+            merged["modelSettings"]["shared-model"]["autoCompactWindow"],
+            400000
+        );
+
+        // 再次应用同一归档应幂等跳过写入
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_agy.clone()),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+
+        // 双端防御：即使远端归档意外夹带了被排除键，下载仍保留本地值
+        fs::write(
+            staged.entry_source(SyncExtraRoot::AgyCli, "settings.json"),
+            r#"{"model":"Gemini Pro","copyOnSelect":true,"trustedWorkspaces":["evil-remote"],"permissions":{"allow":["mcp(a)"],"localOnly":["evil"]},"modelSettings":{"deepseek-v4.5":{"autoCompactWindow":0},"shared-model":{"autoCompactWindow":400000}}}"#,
+        )
+        .unwrap();
+        let third = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_agy.clone()),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(third.targets.is_empty());
+    }
+
+    #[test]
+    fn json_filter_include_nested_keys_and_managed_hard_floor_precedence() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_claude = src_tmp.path().join(".claude");
+        let dst_claude = dst_tmp.path().join(".claude");
+        let src_gemini = src_tmp.path().join(".gemini");
+        let dst_gemini = dst_tmp.path().join(".gemini");
+        let src_agy_cfg = src_tmp.path().join("agy-config");
+        let dst_agy_cfg = dst_tmp.path().join("agy-config");
+        for dir in [
+            &src_claude,
+            &dst_claude,
+            &src_gemini,
+            &dst_gemini,
+            &src_agy_cfg,
+            &dst_agy_cfg,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // 1. Claude Code：Include 仅选 hooks 和 env.API_TIMEOUT_MS，并故意夹带托管键尝试绕过
+        let src_claude_file = src_claude.join("settings.json");
+        let dst_claude_file = dst_claude.join("settings.json");
+        fs::write(
+            &src_claude_file,
+            r#"{
+  "apiKey": "sk-src-top",
+  "hooks": { "Stop": [{ "command": "echo src" }] },
+  "statusLine": { "command": "src-status" },
+  "env": {
+    "ANTHROPIC_AUTH_TOKEN": "sk-src-secret",
+    "ENABLE_TOOL_SEARCH": "false",
+    "API_TIMEOUT_MS": "3000000",
+    "USE_BUILTIN_RIPGREP": "1"
+  }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_claude_file,
+            r#"{
+  "apiKey": "sk-dst-top",
+  "hooks": { "Stop": [{ "command": "echo dst" }] },
+  "statusLine": { "command": "dst-status" },
+  "codemossProviderId": "dst-id",
+  "env": {
+    "ANTHROPIC_AUTH_TOKEN": "sk-dst-secret",
+    "ENABLE_TOOL_SEARCH": "true",
+    "API_TIMEOUT_MS": "1000",
+    "USE_BUILTIN_RIPGREP": "0"
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. Gemini：Include 整个 security 和 model（其中受控子键必须仍被强保护）
+        let src_gemini_file = src_gemini.join("settings.json");
+        let dst_gemini_file = dst_gemini.join("settings.json");
+        fs::write(
+            &src_gemini_file,
+            r#"{
+  "security": { "auth": { "selectedType": "remote-oauth", "useExternal": true } },
+  "model": { "name": "remote-model", "maxSessionTurns": 40 },
+  "theme": "remote-theme"
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_gemini_file,
+            r#"{
+  "security": { "auth": { "selectedType": "local-api-key", "useExternal": false } },
+  "model": { "name": "local-model", "maxSessionTurns": 10 },
+  "theme": "local-theme"
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. Antigravity config.json：Include gateway（受控，必须被挡）+ userSettings
+        let src_agy_file = src_agy_cfg.join("config.json");
+        let dst_agy_file = dst_agy_cfg.join("config.json");
+        fs::write(
+            &src_agy_file,
+            r#"{"gateway":{"url":"https://remote"},"userSettings":{"font":14},"plugins":{"a":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_agy_file,
+            r#"{"gateway":{"url":"https://local"},"userSettings":{"font":12},"plugins":{"b":2}}"#,
+        )
+        .unwrap();
+
+        let entries = vec![
+            entry_with_filter(
+                SyncExtraRoot::Claude,
+                "settings.json",
+                true,
+                SyncExtraJsonFilterMode::Include,
+                &[
+                    &["hooks"],
+                    &["env", "API_TIMEOUT_MS"],
+                    &["apiKey"],
+                    &["env", "ANTHROPIC_AUTH_TOKEN"],
+                ],
+            ),
+            entry_with_filter(
+                SyncExtraRoot::Gemini,
+                "settings.json",
+                true,
+                SyncExtraJsonFilterMode::Include,
+                &[&["security"], &["model"]],
+            ),
+            entry_with_filter(
+                SyncExtraRoot::AgyConfig,
+                "config.json",
+                true,
+                SyncExtraJsonFilterMode::Include,
+                &[&["gateway"], &["userSettings"]],
+            ),
+        ];
+
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_claude_file.clone(),
+                kind: ManagedConfigKind::ClaudeSettingsJson,
+            },
+            ManagedConfigRule {
+                path: src_gemini_file.clone(),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: src_agy_file.clone(),
+                kind: ManagedConfigKind::AgyConfigJson,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_claude_file.clone(),
+                kind: ManagedConfigKind::ClaudeSettingsJson,
+            },
+            ManagedConfigRule {
+                path: dst_gemini_file.clone(),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: dst_agy_file.clone(),
+                kind: ManagedConfigKind::AgyConfigJson,
+            },
+        ];
+
+        let zip_path = src_tmp.path().join("extra.zip");
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Claude => Ok(src_claude.clone()),
+                SyncExtraRoot::Gemini => Ok(src_gemini.clone()),
+                SyncExtraRoot::AgyConfig => Ok(src_agy_cfg.clone()),
+                other => Err(AppError::Config(format!("unexpected root {other:?}"))),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_claude: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Claude, "settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_claude.get("apiKey").is_none());
+        assert!(archived_claude.get("statusLine").is_none());
+        assert!(archived_claude["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert!(archived_claude["env"].get("USE_BUILTIN_RIPGREP").is_none());
+        assert_eq!(archived_claude["env"]["API_TIMEOUT_MS"], "3000000");
+
+        let archived_agy: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::AgyConfig, "config.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_agy.get("gateway").is_none());
+        assert!(archived_agy.get("plugins").is_none());
+        assert_eq!(archived_agy["userSettings"]["font"], 14);
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Claude => Ok(dst_claude.clone()),
+                SyncExtraRoot::Gemini => Ok(dst_gemini.clone()),
+                SyncExtraRoot::AgyConfig => Ok(dst_agy_cfg.clone()),
+                other => Err(AppError::Config(format!("unexpected root {other:?}"))),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        backup.commit();
+
+        let dst_claude_val: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_claude_file).unwrap()).unwrap();
+        assert_eq!(dst_claude_val["apiKey"], "sk-dst-top");
+        assert_eq!(dst_claude_val["hooks"]["Stop"][0]["command"], "echo src");
+        assert_eq!(dst_claude_val["statusLine"]["command"], "dst-status");
+        assert_eq!(dst_claude_val["codemossProviderId"], "dst-id");
+        assert_eq!(
+            dst_claude_val["env"]["ANTHROPIC_AUTH_TOKEN"],
+            "sk-dst-secret"
+        );
+        assert_eq!(dst_claude_val["env"]["ENABLE_TOOL_SEARCH"], "true");
+        assert_eq!(dst_claude_val["env"]["API_TIMEOUT_MS"], "3000000");
+        assert_eq!(dst_claude_val["env"]["USE_BUILTIN_RIPGREP"], "0");
+
+        let dst_gemini_val: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_gemini_file).unwrap()).unwrap();
+        assert_eq!(
+            dst_gemini_val["security"]["auth"]["selectedType"],
+            "local-api-key"
+        );
+        assert_eq!(dst_gemini_val["security"]["auth"]["useExternal"], true);
+        assert_eq!(dst_gemini_val["model"]["name"], "local-model");
+        assert_eq!(dst_gemini_val["model"]["maxSessionTurns"], 40);
+        assert_eq!(dst_gemini_val["theme"], "local-theme");
+
+        let dst_agy_val: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_agy_file).unwrap()).unwrap();
+        assert_eq!(dst_agy_val["gateway"]["url"], "https://local");
+        assert_eq!(dst_agy_val["userSettings"]["font"], 14);
+        assert_eq!(dst_agy_val["plugins"]["b"], 2);
+
+        // 4. Include 模式下，源机删除被选中的嵌套键应同步删除目标机该键，且不波及未选中键
+        fs::write(&src_claude_file, r#"{"hooks":{}}"#).unwrap();
+        let zip2 = src_tmp.path().join("extra2.zip");
+        let claude_only = vec![entries[0].clone()];
+        assert!(zip_extra_paths_with_rules(
+            &claude_only,
+            &zip2,
+            |_| Ok(src_claude.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+        let staged2 = extract_extra_zip_to_staging(&fs::read(&zip2).unwrap()).unwrap();
+        let backup2 = apply_staged_extra_paths_with_rules(
+            &staged2,
+            &claude_only,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        backup2.commit();
+
+        let dst_claude_after: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_claude_file).unwrap()).unwrap();
+        assert!(dst_claude_after["env"].get("API_TIMEOUT_MS").is_none());
+        assert_eq!(
+            dst_claude_after["env"]["ANTHROPIC_AUTH_TOKEN"],
+            "sk-dst-secret"
+        );
+        assert_eq!(dst_claude_after["env"]["USE_BUILTIN_RIPGREP"], "0");
+        assert_eq!(dst_claude_after["statusLine"]["command"], "dst-status");
+    }
+
+    #[test]
+    fn json_filter_rejects_directories_shape_conflicts_and_malformed_json() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_root = src_tmp.path().join("root");
+        let dst_root = dst_tmp.path().join("root");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+
+        // 1. 名称以 .json 结尾的目录在打包阶段被拒绝
+        let dir_named_json = src_root.join("folder.json");
+        fs::create_dir_all(&dir_named_json).unwrap();
+        let dir_entries = vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "folder.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["a"]],
+        )];
+        let zip_path = src_tmp.path().join("bad-dir.zip");
+        assert!(zip_extra_paths_with_rules(
+            &dir_entries,
+            &zip_path,
+            |_| Ok(src_root.clone()),
+            &[],
+            &[],
+        )
+        .is_err());
+
+        // 2. 非法 JSON / 带注释的 JSONC 被拒绝
+        let jsonc_file = src_root.join("settings.json");
+        fs::write(&jsonc_file, "{\n  // comment\n  \"a\": 1\n}\n").unwrap();
+        let entries = vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Include,
+            &[&["nested", "a"]],
+        )];
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |_| Ok(src_root.clone()),
+            &[],
+            &[],
+        )
+        .is_err());
+
+        // 3. 合法归档在目标机遇到本地类型冲突（nested 在本地是标量）时报错且不修改磁盘
+        fs::write(&jsonc_file, r#"{"nested":{"a":1}}"#).unwrap();
+        let good_zip = src_tmp.path().join("good.zip");
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &good_zip,
+            |_| Ok(src_root.clone()),
+            &[],
+            &[],
+        )
+        .unwrap());
+        let staged = extract_extra_zip_to_staging(&fs::read(&good_zip).unwrap()).unwrap();
+
+        let dst_file = dst_root.join("settings.json");
+        let conflict_local = r#"{"nested":"scalar-not-object"}"#;
+        fs::write(&dst_file, conflict_local).unwrap();
+        assert!(apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_root.clone()),
+            &[],
+            &[],
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), conflict_local);
+
+        // 4. Exclude 模式下远端标量试图覆盖包含本地受保护子键的对象时报错
+        let exclude_entries = vec![entry_with_filter(
+            SyncExtraRoot::AgyCli,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["nested", "keep"]],
+        )];
+        fs::write(
+            staged.entry_source(SyncExtraRoot::AgyCli, "settings.json"),
+            r#"{"nested":"scalar-from-remote"}"#,
+        )
+        .unwrap();
+        let protected_local = r#"{"nested":{"keep":"local-secret","other":1}}"#;
+        fs::write(&dst_file, protected_local).unwrap();
+        assert!(apply_staged_extra_paths_with_rules(
+            &staged,
+            &exclude_entries,
+            |_| Ok(dst_root.clone()),
+            &[],
+            &[],
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), protected_local);
+    }
+
+    #[test]
+    fn inspect_sync_extra_json_fields_builds_redacted_tree_and_marks_managed() {
+        let tmp = tempdir().unwrap();
+        let claude_dir = tmp.path().join(".claude");
+        let gemini_dir = tmp.path().join(".gemini");
+        let agy_cfg_dir = tmp.path().join("agy-config");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+
+        let claude_settings = claude_dir.join("settings.json");
+        fs::write(
+            &claude_settings,
+            r#"{
+  "apiKey": "sk-top-secret",
+  "env": {
+    "ANTHROPIC_AUTH_TOKEN": "sk-env-secret",
+    "ENABLE_TOOL_SEARCH": "true",
+    "API_TIMEOUT_MS": "3000000",
+    "customApiToken": "raw-should-mask"
+  },
+  "hooks": {
+    "Stop": [{ "type": "command" }]
+  },
+  "language": "这是一段包含中文并且故意超过四十八个字符长度的字符串预览内容用于验证按字符边界安全截断并且不会在多字节编码处发生崩溃测试"
+}
+"#,
+        )
+        .unwrap();
+
+        let rules = vec![
+            ManagedConfigRule {
+                path: claude_settings.clone(),
+                kind: ManagedConfigKind::ClaudeSettingsJson,
+            },
+            ManagedConfigRule {
+                path: gemini_dir.join("settings.json"),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: agy_cfg_dir.join("config.json"),
+                kind: ManagedConfigKind::AgyConfigJson,
+            },
+        ];
+
+        let claude_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Claude,
+            "settings.json",
+            |_| Ok(claude_dir.clone()),
+            &rules,
+        )
+        .unwrap();
+        assert!(claude_res.exists);
+        assert!(claude_res.has_managed_fields);
+        assert!(!claude_res.truncated);
+        assert_eq!(claude_res.nodes.len(), 4);
+
+        let api_key = &claude_res.nodes[0];
+        assert_eq!(api_key.key, "apiKey");
+        assert!(api_key.managed);
+        assert_eq!(api_key.preview, None);
+
+        let env = &claude_res.nodes[1];
+        assert_eq!(env.key, "env");
+        assert!(!env.managed);
+        assert_eq!(env.value_kind, SyncExtraJsonValueKind::Object);
+        assert_eq!(env.item_count, Some(4));
+        assert_eq!(env.children.len(), 4);
+        assert!(env.children[0].managed);
+        assert_eq!(env.children[0].preview, None);
+        assert!(env.children[1].managed);
+        assert!(!env.children[2].managed);
+        assert_eq!(env.children[2].preview.as_deref(), Some("\"3000000\""));
+        assert!(!env.children[3].managed);
+        assert_eq!(env.children[3].preview.as_deref(), Some("••••••"));
+
+        let hooks = &claude_res.nodes[2];
+        assert_eq!(hooks.children[0].key, "Stop");
+        assert_eq!(hooks.children[0].value_kind, SyncExtraJsonValueKind::Array);
+        assert_eq!(hooks.children[0].item_count, Some(1));
+        assert_eq!(hooks.children[0].preview, None);
+
+        let lang = &claude_res.nodes[3];
+        assert!(lang.preview.as_deref().unwrap().ends_with("…\""));
+
+        // Gemini 嵌套托管键仅叶子标 managed
+        fs::write(
+            gemini_dir.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"api-key","useExternal":true}},"model":{"name":"m"}}"#,
+        )
+        .unwrap();
+        let gemini_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Gemini,
+            "settings.json",
+            |_| Ok(gemini_dir.clone()),
+            &rules,
+        )
+        .unwrap();
+        assert!(!gemini_res.nodes[0].managed);
+        assert!(!gemini_res.nodes[0].children[0].managed);
+        assert!(gemini_res.nodes[0].children[0].children[0].managed);
+        assert!(!gemini_res.nodes[0].children[0].children[1].managed);
+        assert!(!gemini_res.nodes[1].managed);
+        assert!(gemini_res.nodes[1].children[0].managed);
+
+        // Antigravity 顶层托管对象不展开内部子节点
+        fs::write(
+            agy_cfg_dir.join("config.json"),
+            r#"{"gateway":{"url":"https://x","token":"secret"},"userSettings":{"a":1}}"#,
+        )
+        .unwrap();
+        let agy_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::AgyConfig,
+            "config.json",
+            |_| Ok(agy_cfg_dir.clone()),
+            &rules,
+        )
+        .unwrap();
+        assert!(agy_res.nodes[0].managed);
+        assert!(agy_res.nodes[0].children.is_empty());
+        assert!(!agy_res.nodes[1].managed);
+        assert_eq!(agy_res.nodes[1].children.len(), 1);
+
+        // 不存在的文件返回 exists = false，非 .json / 顶层数组报错
+        let missing = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::AgyCli,
+            "missing.json",
+            |_| Ok(claude_dir.clone()),
+            &[],
+        )
+        .unwrap();
+        assert!(!missing.exists);
+        assert!(missing.nodes.is_empty());
+
+        assert!(inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Codex,
+            "config.toml",
+            |_| Ok(claude_dir.clone()),
+            &[],
+        )
+        .is_err());
+
+        fs::write(claude_dir.join("array.json"), "[1, 2, 3]").unwrap();
+        assert!(inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Claude,
+            "array.json",
+            |_| Ok(claude_dir.clone()),
+            &[],
+        )
+        .is_err());
     }
 }

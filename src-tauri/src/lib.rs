@@ -1810,6 +1810,7 @@ pub fn run() {
             commands::set_sync_extra_paths,
             commands::get_sync_extra_roots,
             commands::list_sync_extra_root_entries,
+            commands::inspect_sync_extra_json_fields,
             commands::save_file_dialog,
             commands::open_file_dialog,
             commands::open_zip_file_dialog,

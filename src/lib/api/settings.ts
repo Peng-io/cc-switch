@@ -5,6 +5,7 @@ import type {
   S3SyncSettings,
   RemoteSnapshotInfo,
   SyncExtraBrowseResult,
+  SyncExtraJsonInspectResult,
   SyncExtraPathEntry,
   SyncExtraRoot,
   SyncExtraRootInfo,
@@ -329,6 +330,16 @@ export const settingsApi = {
     return await invoke("list_sync_extra_root_entries", {
       root,
       ...(subdir ? { subdir } : {}),
+    });
+  },
+
+  async inspectSyncExtraJsonFields(
+    root: SyncExtraRoot,
+    path: string,
+  ): Promise<SyncExtraJsonInspectResult> {
+    return await invoke("inspect_sync_extra_json_fields", {
+      root,
+      path,
     });
   },
 

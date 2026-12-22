@@ -7,6 +7,7 @@ import {
   FolderPlus,
   Info,
   Loader2,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
@@ -23,8 +24,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SyncExtraPathPickerDialog } from "./SyncExtraPathPickerDialog";
+import { SyncExtraJsonFieldsDialog } from "./SyncExtraJsonFieldsDialog";
 import { cn } from "@/lib/utils";
-import type { SyncExtraPathEntry, SyncExtraRoot } from "@/types";
+import type {
+  SyncExtraJsonFilter,
+  SyncExtraPathEntry,
+  SyncExtraRoot,
+} from "@/types";
 
 const MAX_SYNC_EXTRA_PATHS = 128;
 
@@ -206,6 +212,10 @@ function isNested(a: string, b: string): boolean {
   return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
+function isJsonFilePath(path: string): boolean {
+  return path.toLowerCase().endsWith(".json");
+}
+
 function validateNewEntry(
   root: SyncExtraRoot,
   rawPath: string,
@@ -283,6 +293,7 @@ export function SyncExtraPathsSection() {
   const [inputPath, setInputPath] = useState("");
   const [inputError, setInputError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [filterTargetKey, setFilterTargetKey] = useState<string | null>(null);
 
   const {
     data: paths = [],
@@ -433,11 +444,45 @@ export function SyncExtraPathsSection() {
     }
   };
 
+  const handleSaveJsonFilter = async (
+    target: SyncExtraPathEntry,
+    nextFilter: SyncExtraJsonFilter | undefined,
+  ) => {
+    const next = paths.map((entry) => {
+      if (entry.root !== target.root || entry.path !== target.path) {
+        return entry;
+      }
+      if (!nextFilter) {
+        const { jsonFilter: _removed, ...rest } = entry;
+        return rest;
+      }
+      return { ...entry, jsonFilter: nextFilter };
+    });
+    await saveMutation.mutateAsync(next);
+    toast.success(t("settings.syncExtraPaths.saved"));
+  };
+
   const selectedResolvedDir = rootDirMap.get(selectedRoot);
   const selectedRootMeta =
     SYNC_EXTRA_ROOT_MAP.get(selectedRoot) ?? SYNC_EXTRA_ROOTS[0];
   const selectedRootLabel =
     rootLabelMap.get(selectedRoot) ?? t(selectedRootMeta.labelKey);
+
+  const filterTargetEntry = useMemo(
+    () =>
+      filterTargetKey
+        ? (paths.find(
+            (entry) => `${entry.root}:${entry.path}` === filterTargetKey,
+          ) ?? null)
+        : null,
+    [filterTargetKey, paths],
+  );
+  const filterTargetRootMeta = filterTargetEntry
+    ? (SYNC_EXTRA_ROOT_MAP.get(filterTargetEntry.root) ?? SYNC_EXTRA_ROOTS[0])
+    : selectedRootMeta;
+  const filterTargetRootLabel = filterTargetEntry
+    ? (rootLabelMap.get(filterTargetEntry.root) ?? filterTargetEntry.root)
+    : selectedRootLabel;
 
   return (
     <div className="space-y-4">
@@ -607,9 +652,22 @@ export function SyncExtraPathsSection() {
         <ul className="divide-y divide-border rounded-lg border border-border bg-subtle">
           {visiblePaths.map((item) => {
             const rootMeta = SYNC_EXTRA_ROOT_MAP.get(item.root);
+            const itemKey = `${item.root}:${item.path}`;
+            const canFilterJson = isJsonFilePath(item.path);
+            const filterCount = item.jsonFilter?.paths.length ?? 0;
+            const filterButtonLabel =
+              item.jsonFilter && filterCount > 0
+                ? item.jsonFilter.mode === "exclude"
+                  ? t("settings.syncExtraPaths.filterBadgeExclude", {
+                      count: filterCount,
+                    })
+                  : t("settings.syncExtraPaths.filterBadgeInclude", {
+                      count: filterCount,
+                    })
+                : t("settings.syncExtraPaths.filterFields");
             return (
               <li
-                key={`${item.root}:${item.path}`}
+                key={itemKey}
                 className="flex items-center justify-between gap-3 px-3 py-2.5"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -629,6 +687,30 @@ export function SyncExtraPathsSection() {
                   </code>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
+                  {canFilterJson && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className={cn(
+                        "h-7 gap-1 px-2 text-[11px]",
+                        item.jsonFilter && filterCount > 0
+                          ? item.jsonFilter.mode === "exclude"
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                            : "border-orange-500/40 bg-action-soft text-action-text hover:bg-orange-500/20"
+                          : "text-fg-2 hover:text-fg-1",
+                      )}
+                      onClick={() => setFilterTargetKey(itemKey)}
+                      disabled={!canMutate}
+                      aria-label={t(
+                        "settings.syncExtraPaths.configureJsonFilter",
+                        { path: item.path },
+                      )}
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span>{filterButtonLabel}</span>
+                    </Button>
+                  )}
                   <Switch
                     checked={item.enabled}
                     onCheckedChange={(checked) =>
@@ -678,6 +760,28 @@ export function SyncExtraPathsSection() {
         maxPaths={MAX_SYNC_EXTRA_PATHS}
         isSaving={saveMutation.isPending}
         onConfirm={handleAddBatch}
+      />
+
+      <SyncExtraJsonFieldsDialog
+        open={filterTargetEntry !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            setFilterTargetKey(null);
+          }
+        }}
+        entry={filterTargetEntry}
+        rootLabel={filterTargetRootLabel}
+        rootApp={filterTargetRootMeta.app}
+        rootBadge={
+          "badge" in filterTargetRootMeta
+            ? filterTargetRootMeta.badge
+            : undefined
+        }
+        isSaving={saveMutation.isPending}
+        onSave={async (nextFilter) => {
+          if (!filterTargetEntry) return;
+          await handleSaveJsonFilter(filterTargetEntry, nextFilter);
+        }}
       />
     </div>
   );

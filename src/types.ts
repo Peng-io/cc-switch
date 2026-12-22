@@ -432,11 +432,19 @@ export type SyncExtraRoot =
   | "qoder"
   | "qoder_cn";
 
+export type SyncExtraJsonFilterMode = "exclude" | "include";
+
+export interface SyncExtraJsonFilter {
+  mode: SyncExtraJsonFilterMode;
+  paths: string[][];
+}
+
 // 单条自定义云同步路径
 export interface SyncExtraPathEntry {
   root: SyncExtraRoot;
   path: string;
   enabled: boolean;
+  jsonFilter?: SyncExtraJsonFilter;
 }
 
 // 受支持的自定义同步根目录及其本机解析目录
@@ -476,6 +484,34 @@ export interface SyncExtraBrowseResult {
   exists: boolean;
   truncated: boolean;
   entries: SyncExtraBrowseEntry[];
+}
+
+export type SyncExtraJsonValueKind =
+  | "object"
+  | "array"
+  | "string"
+  | "number"
+  | "boolean"
+  | "null";
+
+export interface SyncExtraJsonFieldNode {
+  key: string;
+  path: string[];
+  valueKind: SyncExtraJsonValueKind;
+  itemCount?: number;
+  preview?: string;
+  managed: boolean;
+  children?: SyncExtraJsonFieldNode[];
+}
+
+export interface SyncExtraJsonInspectResult {
+  root: SyncExtraRoot;
+  path: string;
+  resolvedPath: string;
+  exists: boolean;
+  hasManagedFields: boolean;
+  truncated: boolean;
+  nodes: SyncExtraJsonFieldNode[];
 }
 
 /** 用量金额的显示方式；对应 Rust `UsageDisplaySettings`。值由前端校验兜底。 */

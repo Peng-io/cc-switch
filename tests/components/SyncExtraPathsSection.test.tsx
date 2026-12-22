@@ -11,6 +11,7 @@ import {
 import { APP_IDS } from "@/config/appSpecs";
 import type {
   SyncExtraBrowseResult,
+  SyncExtraJsonInspectResult,
   SyncExtraPathEntry,
   SyncExtraRootInfo,
 } from "@/types";
@@ -38,6 +39,20 @@ vi.mock("react-i18next", () => ({
     t: (key: string, params?: Record<string, unknown>) => {
       if (params?.dir) return `${key}:${params.dir}`;
       if (params?.name) return `${key}:${params.name}`;
+      if (
+        params?.path &&
+        (key.includes(".jsonFilter.") || key.endsWith(".configureJsonFilter"))
+      ) {
+        return `${key}:${params.path}`;
+      }
+      if (
+        params?.count !== undefined &&
+        (key.includes(".jsonFilter.") ||
+          key.endsWith(".filterBadgeExclude") ||
+          key.endsWith(".filterBadgeInclude"))
+      ) {
+        return `${key}:${params.count}`;
+      }
       return key;
     },
   }),
@@ -117,6 +132,7 @@ const { settingsApiMock } = vi.hoisted(() => ({
     setSyncExtraPaths: vi.fn(),
     getSyncExtraRoots: vi.fn(),
     listSyncExtraRootEntries: vi.fn(),
+    inspectSyncExtraJsonFields: vi.fn(),
   },
 }));
 
@@ -175,6 +191,7 @@ describe("SyncExtraPathsSection", () => {
     settingsApiMock.setSyncExtraPaths.mockReset();
     settingsApiMock.getSyncExtraRoots.mockReset();
     settingsApiMock.listSyncExtraRootEntries.mockReset();
+    settingsApiMock.inspectSyncExtraJsonFields.mockReset();
 
     settingsApiMock.getSyncExtraPaths.mockResolvedValue([]);
     settingsApiMock.setSyncExtraPaths.mockImplementation(
@@ -189,6 +206,15 @@ describe("SyncExtraPathsSection", () => {
       truncated: false,
       entries: [],
     } satisfies SyncExtraBrowseResult);
+    settingsApiMock.inspectSyncExtraJsonFields.mockResolvedValue({
+      root: "claude",
+      path: "settings.json",
+      resolvedPath: "/home/user/.claude/settings.json",
+      exists: true,
+      hasManagedFields: false,
+      truncated: false,
+      nodes: [],
+    } satisfies SyncExtraJsonInspectResult);
   });
 
   it("covers every AppId in order and defines i18n labels in all 8 locales", () => {
@@ -221,6 +247,10 @@ describe("SyncExtraPathsSection", () => {
       expect(syncExtra.browse).toBeTruthy();
       expect(syncExtra.emptyForRoot).toBeTruthy();
       expect(syncExtra.loadFailed).toBeTruthy();
+      expect(syncExtra.filterFields).toBeTruthy();
+      expect(syncExtra.filterBadgeExclude).toBeTruthy();
+      expect(syncExtra.filterBadgeInclude).toBeTruthy();
+      expect(syncExtra.configureJsonFilter).toBeTruthy();
 
       const rootLabels = syncExtra.roots as Record<string, string>;
       for (const root of SYNC_EXTRA_ROOTS) {
@@ -265,6 +295,50 @@ describe("SyncExtraPathsSection", () => {
         "hintBuiltinConfigTooltip",
       ]) {
         expect(pickerLabels[key]).toBeTruthy();
+      }
+
+      const jsonFilterLabels = syncExtra.jsonFilter as Record<string, unknown>;
+      for (const key of [
+        "title",
+        "description",
+        "modeLabel",
+        "modeExclude",
+        "modeInclude",
+        "modeExcludeHint",
+        "modeIncludeHint",
+        "selectAll",
+        "selectNone",
+        "expandAll",
+        "collapseAll",
+        "refresh",
+        "managedNotice",
+        "truncatedNotice",
+        "loadFailed",
+        "fileNotFound",
+        "emptyObject",
+        "expandNode",
+        "collapseNode",
+        "toggleField",
+        "badgeManaged",
+        "managedTooltip",
+        "badgeMissingLocally",
+        "missingLocallyTooltip",
+        "badgeLocalOnly",
+        "typeObject",
+        "typeArray",
+        "summarySyncAll",
+        "summaryExclude",
+        "summaryInclude",
+        "emptyIncludeError",
+        "removeRule",
+        "clearFilter",
+        "save",
+      ]) {
+        expect(jsonFilterLabels[key]).toBeTruthy();
+      }
+      const jsonTypeLabels = jsonFilterLabels.type as Record<string, string>;
+      for (const typeKey of ["string", "number", "boolean", "null"]) {
+        expect(jsonTypeLabels[typeKey]).toBeTruthy();
       }
     }
   });
@@ -946,6 +1020,273 @@ describe("SyncExtraPathsSection", () => {
       expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
         { root: "claude", path: "CLAUDE.md", enabled: true },
         { root: "claude", path: "config/mcp_config.json", enabled: true },
+      ]);
+    });
+  });
+
+  it("only offers JSON field filtering on .json entries and saves nested exclude rules", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "hooks", enabled: true },
+      { root: "claude", path: "settings.json", enabled: true },
+    ]);
+    settingsApiMock.inspectSyncExtraJsonFields.mockResolvedValue({
+      root: "claude",
+      path: "settings.json",
+      resolvedPath: "/home/user/.claude/settings.json",
+      exists: true,
+      hasManagedFields: false,
+      truncated: false,
+      nodes: [
+        {
+          key: "model",
+          path: ["model"],
+          valueKind: "string",
+          preview: '"Gemini Pro"',
+          managed: false,
+        },
+        {
+          key: "trustedWorkspaces",
+          path: ["trustedWorkspaces"],
+          valueKind: "array",
+          itemCount: 3,
+          managed: false,
+        },
+        {
+          key: "permissions",
+          path: ["permissions"],
+          valueKind: "object",
+          itemCount: 2,
+          managed: false,
+          children: [
+            {
+              key: "allow",
+              path: ["permissions", "allow"],
+              valueKind: "array",
+              itemCount: 1,
+              managed: false,
+            },
+            {
+              key: "localOnly",
+              path: ["permissions", "localOnly"],
+              valueKind: "array",
+              itemCount: 1,
+              managed: false,
+            },
+          ],
+        },
+      ],
+    } satisfies SyncExtraJsonInspectResult);
+
+    renderSection();
+    await screen.findByText("settings.json");
+
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:hooks",
+      }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:settings.json",
+      }),
+    );
+
+    const trustedCheckbox = await screen.findByLabelText(
+      "settings.syncExtraPaths.jsonFilter.toggleField:trustedWorkspaces",
+    );
+    expect(trustedCheckbox).toBeChecked();
+    fireEvent.click(trustedCheckbox);
+    expect(trustedCheckbox).not.toBeChecked();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.expandNode:permissions",
+      }),
+    );
+    const localOnlyCheckbox = await screen.findByLabelText(
+      "settings.syncExtraPaths.jsonFilter.toggleField:permissions / localOnly",
+    );
+    fireEvent.click(localOnlyCheckbox);
+
+    const permissionsCheckbox = screen.getByLabelText(
+      "settings.syncExtraPaths.jsonFilter.toggleField:permissions",
+    );
+    expect(permissionsCheckbox).toHaveAttribute("aria-checked", "mixed");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.save",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
+        { root: "claude", path: "hooks", enabled: true },
+        {
+          root: "claude",
+          path: "settings.json",
+          enabled: true,
+          jsonFilter: {
+            mode: "exclude",
+            paths: [["permissions", "localOnly"], ["trustedWorkspaces"]],
+          },
+        },
+      ]);
+    });
+
+    expect(
+      await screen.findByText("settings.syncExtraPaths.filterBadgeExclude:2"),
+    ).toBeInTheDocument();
+  });
+
+  it("locks managed fields, expands parent selections in include mode, and supports clearing filters", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      {
+        root: "claude",
+        path: "settings.json",
+        enabled: true,
+        jsonFilter: {
+          mode: "exclude",
+          paths: [["windowsOnlyKey"]],
+        },
+      },
+    ]);
+    settingsApiMock.inspectSyncExtraJsonFields.mockResolvedValue({
+      root: "claude",
+      path: "settings.json",
+      resolvedPath: "/home/user/.claude/settings.json",
+      exists: true,
+      hasManagedFields: true,
+      truncated: false,
+      nodes: [
+        {
+          key: "env",
+          path: ["env"],
+          valueKind: "object",
+          itemCount: 3,
+          managed: false,
+          children: [
+            {
+              key: "ANTHROPIC_AUTH_TOKEN",
+              path: ["env", "ANTHROPIC_AUTH_TOKEN"],
+              valueKind: "string",
+              managed: true,
+            },
+            {
+              key: "API_TIMEOUT_MS",
+              path: ["env", "API_TIMEOUT_MS"],
+              valueKind: "string",
+              preview: '"3000000"',
+              managed: false,
+            },
+            {
+              key: "USE_BUILTIN_RIPGREP",
+              path: ["env", "USE_BUILTIN_RIPGREP"],
+              valueKind: "string",
+              preview: '"0"',
+              managed: false,
+            },
+          ],
+        },
+        {
+          key: "hooks",
+          path: ["hooks"],
+          valueKind: "object",
+          itemCount: 1,
+          managed: false,
+        },
+      ],
+    } satisfies SyncExtraJsonInspectResult);
+
+    renderSection();
+    await screen.findByText("settings.syncExtraPaths.filterBadgeExclude:1");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:settings.json",
+      }),
+    );
+
+    // 保留本地不存在的已保存规则键
+    expect(
+      await screen.findByText(
+        "settings.syncExtraPaths.jsonFilter.badgeMissingLocally",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("settings.syncExtraPaths.jsonFilter.managedNotice"),
+    ).toBeInTheDocument();
+
+    // 展开 env 验证托管字段被锁定
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.expandNode:env",
+      }),
+    );
+    const managedCheckbox = await screen.findByLabelText(
+      "settings.syncExtraPaths.jsonFilter.toggleField:env / ANTHROPIC_AUTH_TOKEN",
+    );
+    expect(managedCheckbox).toBeDisabled();
+
+    // 切换到仅同步模式：未选字段时保存按钮禁用
+    fireEvent.click(
+      screen.getByRole("radio", {
+        name: "settings.syncExtraPaths.jsonFilter.modeInclude",
+      }),
+    );
+    const saveButton = screen.getByRole("button", {
+      name: "settings.syncExtraPaths.jsonFilter.save",
+    });
+    expect(saveButton).toBeDisabled();
+
+    // 勾选父节点 env 后取消单个子键 USE_BUILTIN_RIPGREP，应自动展开为非托管兄弟键 API_TIMEOUT_MS
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.jsonFilter.toggleField:env",
+      ),
+    );
+    fireEvent.click(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.jsonFilter.toggleField:env / USE_BUILTIN_RIPGREP",
+      ),
+    );
+    expect(saveButton).not.toBeDisabled();
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
+        {
+          root: "claude",
+          path: "settings.json",
+          enabled: true,
+          jsonFilter: {
+            mode: "include",
+            paths: [["env", "API_TIMEOUT_MS"]],
+          },
+        },
+      ]);
+    });
+
+    expect(
+      await screen.findByText("settings.syncExtraPaths.filterBadgeInclude:1"),
+    ).toBeInTheDocument();
+
+    // 再次打开并清除筛选
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:settings.json",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.clearFilter",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenLastCalledWith([
+        { root: "claude", path: "settings.json", enabled: true },
       ]);
     });
   });
