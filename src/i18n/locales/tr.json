@@ -258,6 +258,7 @@
       "agyBindingMissing": "Bu karta bağlı Antigravity hesabı bu bilgisayarda yok. Hesabı Hesaplar bölümünden ekleyin veya bu başlatma için agy'nin mevcut oturumunu kullanın.",
       "agyUseCurrentLogin": "Bu başlatma için agy'nin mevcut oturumunu kullan",
       "agySwitchBody": "Terminal açılmadan önce agy'nin oturumu {{account}} hesabına geçirilir; bundan sonra başlatılan agy oturumları bu hesabı kullanır.",
+      "isolationBodyAgy": "Bu terminal etkin sağlayıcıyı değiştirmeden “{{name}}” kullanmaya devam eder. agy bu kartın izin kurallarını ayrı kaydettiği için başka bir yerde izin verdiğiniz işlemler için yeniden onay isteyebilir.",
       "isolationBodyCopilot": "Bu terminaldeki copilot, yalnızca bu oturum için --model ile \"{{name}}\" sağlayıcısının ilk modeliyle başlar. Uç nokta ve anahtar Copilot'un providers.json dosyasından okunur; diğer terminaller de /model ile seçebilir."
     },
     "name": "İsim",
@@ -562,20 +563,21 @@
       "trayStyleMenu": "Menü",
       "trayStyleHelp": "Tepsi simgesine tıkladığınızda ne açılacağını belirler (Windows'ta sol tıklama her zaman ana pencereyi, sağ tıklama ise seçilen görünümü açar). Panel: her uygulamanın etkin sağlayıcısını, kotasını ve kullanımını arama ve geçiş seçenekleriyle gösterir. Menü: sistemin yerel menüsünü açar. Değişiklik hemen uygulanır.",
       "minimizeToTrayHelp": "Açık olduğunda, kapat düğmesi yalnızca pencereyi gizler ve CC Switch sistem tepsisinde çalışmaya devam eder (hafif mod tepsi menüsündedir). Kapatıldığında kapatma düğmesi kapanır.",
-      "terminalHelp": "Sağlayıcı kartlarındaki “Açık terminal”in kullandığı terminal. Mevcut değilse sistemin varsayılan terminali kullanılır."
+      "terminalHelp": "Sağlayıcı kartlarındaki “Açık terminal”in kullandığı terminal. Mevcut değilse sistemin varsayılan terminali kullanılır.",
+      "confirmDesktopRestartHelp": "Devre dışı bırakıldığında, bildirimlerde \"Uygulamayı yeniden başlat\"a tıklamak onay penceresini atlar ve çalışan masaüstü uygulamasını hemen yeniden başlatır."
     },
     "tabGeneral": "Genel",
     "tabAuth": "Kimlik doğrulama",
     "tabAdvanced": "Gelişmiş",
     "tabProxy": "Yönlendirme",
     "authCenter": {
-      "description": "Sağlayıcı olarak GitHub Copilot, ChatGPT ve xAI aboneliklerini kullanın. Yönlendirme hizmeti kimlik bilgilerini enjekte eder, böylece bu sağlayıcılar Yönlendirme modunda çalışır (Codex'in resmî oturum açma entegrasyonu hariç). Antigravity hesapları agy'nin resmî oturum açma hesabını değiştirir. Qoder hesapları, Uygulamalar sayfasında seçilen sürüm için resmî Qoder CLI oturumunu değiştirir.",
+      "description": "Yönlendirme hizmetinin kimlik bilgilerini enjekte ettiği OAuth aboneliklerini (GitHub Copilot, ChatGPT ve xAI — Codex'in resmî oturum açma entegrasyonu hariç Yönlendirme modunda sağlayıcı olarak kullanılır), Claude, Kimi Code, Antigravity, WorkBuddy, CodeBuddy ile Qoder (Uygulamalar sayfasında seçilen sürüm için) resmî çoklu hesap geçişlerini ve DeepSeek Harness resmî oturum açmasını (tek hesap) yönetin.",
       "beta": "beta"
     },
     "advanced": {
       "configDir": {
         "title": "Yapılandırma Dizini",
-        "description": "Claude, Codex ve Gemini yapılandırmaları için depolama yollarını yönetin"
+        "description": "Desteklenen uygulamaların yapılandırma depolama yollarını yönetin"
       },
       "proxy": {
         "title": "Yerel Yönlendirme",
@@ -1103,6 +1105,7 @@
     "silentStartupDescription": "Ana pencereyi göstermeden arka plan modunda başlat",
     "autoLaunchFailed": "Otomatik başlatma ayarlanamadı",
     "minimizeToTray": "Kapatıldığında tepsiye küçült",
+    "confirmDesktopRestart": "Masaüstü uygulamalarını yeniden başlatmadan önce onayla",
     "minimizeToTrayDescription": "İşaretlendiğinde kapat düğmesine basıldığında sistem tepsisinde gizlenir, aksi halde uygulama doğrudan çıkar.",
     "useAppWindowControls": "Uygulama düzeyinde pencere kontrollerini etkinleştir",
     "useAppWindowControlsDescription": "Uygulama başlığındaki yerleşik küçültme, büyütme/geri yükleme ve kapatma düğmelerini kullanın.",
@@ -1696,6 +1699,7 @@
     "mcodeDeleteHint": "MiniMax Code'de silin",
     "codebuddyDeleteHint": "Bu oturumu CodeBuddy'da yönetin: arka plan işleri, ekip üyeleri ve dosya geçmişi bu kayda başvurur",
     "zcodeDeleteHint": "Geçmişin ve kullanım kayıtlarının tutarlı kalması için bu oturumu ZCode içinde silin",
+    "openclawDeleteHint": "Veritabanının ve arşivlerin tutarlı kalması için bu oturumu OpenClaw içinde silin",
     "groupMeta": "{{count}} oturumları · {{time}}",
     "bucketToday": "Bugün",
     "bucketYesterday": "Dün",
@@ -1840,6 +1844,7 @@
         "slashCommand": "{{command}} koştu",
         "subAgent": "Alt ajan {{name}}",
         "goal": "Hedef · {{status}}",
+        "coldStorage": "İçerik OpenClaw tarafından arşivlendi. OpenClaw içinde görüntüleyin",
         "goalPlain": "Hedef",
         "goalStatus": {
           "active": "Etkin",
@@ -1934,6 +1939,8 @@
     "billingMultiplier": "Sağlayıcı maliyet çarpanı",
     "billingMultiplierHelp": "Bu sağlayıcıdaki her modelin referans fiyatı, yerel yönlendirmeden geçen isteklerin maliyetini tahmin etmek için bu değerle çarpılır. 0.5 yarı fiyat demektir; 1× için boş bırakın. Yalnızca sonraki istekleri etkiler; doğrudan modda (yönlendirme kapalı) oturum kayıtlarından içe aktarılan kullanım yine 1× olarak sayılır.",
     "billingMultiplierInvalid": "0 ile 1000 arasında bir sayı girin veya 1× için boş bırakın.",
+    "peakPricing": "DeepSeek yoğun saat fiyatı",
+    "peakPricingHelp": "Bu sağlayıcı DeepSeek modelleri için yoğun ve sakin saatlerde ayrı fiyat uyguluyorsa açın; yoğun saat fiyatı sakin saat fiyatının 2 katıdır. DeepSeek'in kendi yoğun saatleri Pekin saatiyle pazartesi–cuma 9:00–12:00 ve 14:00–18:00'dir, Çin resmî tatilleri hariçtir; farklı saatler kullandığı bilinen sağlayıcılar kendi saatlerine göre hesaplanır. Hem doğrudan hem yönlendirme modunda geçerlidir ve yalnızca sonraki istekleri etkiler. DeepSeek, OpenCode Go ve Ollama Cloud gibi bu şekilde ücretlendirdiği doğrulanan sağlayıcılarda varsayılan olarak açıktır.",
     "nativeConfig": {
       "title": "Yapılandırma dosyası {{path}} (yalnızca bu sağlayıcı)",
       "hint": "Bu sağlayıcının dosyadaki bölümünü uygulamanın kendi biçiminde gösterir ve kaydettiğinizde oraya yazar. Varsayılan model gibi genel ayarlar burada yer almaz. Buraya yazılan yorumlar kaydedilmez.",
@@ -2591,6 +2598,7 @@
       "codingPlan": "Kodlama Planı",
       "agentPlan": "Ajan Planı",
       "tokenPlan": "Token Planı",
+      "tokenPass": "Token Pass",
       "enterpriseLite": "Kurumsal Lite",
       "enterprisePro": "Kurumsal Pro",
       "stepPlan": "Adım Planı",
@@ -2756,6 +2764,10 @@
     "longContext": "Uzun bağlam",
     "longContextRate": "Girdi ve önbellek ×2, çıktı ×1,5",
     "longContextHint": "Bu isteğin girdisi (önbellek dahil) 272K token'ı aştığı için uzun bağlam fiyatıyla hesaplandı",
+    "peakPrice": "Yoğun saat fiyatı",
+    "offPeakPrice": "Sakin saat fiyatı",
+    "pricePeriod": "Fiyat dönemi",
+    "peakPriceHint": "Yoğun saat fiyatı sakin saat fiyatının 2 katıdır; isteğin başladığı saat esas alınır",
     "requestDetail": "Talep Detayı",
     "requestNotFound": "İstek bulunamadı",
     "requestLoadFailed": "İstek ayrıntıları yüklenemedi",
@@ -3153,7 +3165,7 @@
   "errors": {
     "usage_query_failed": "Kullanım sorgusu başarısız oldu",
     "configLoadFailedTitle": "Yapılandırma Yükleme Başarısız Oldu",
-    "configLoadFailedMessage": "Yapılandırma dosyası okunamıyor:\n{{path}}\n\nHata ayrıntıları:\n{{detail}}\n\nLütfen JSON'nin geçerli olup olmadığını kontrol edin veya aynı dizindeki bir yedekleme dosyasından (örn. config.json.bak) geri yükleyin.\n\nBu sorunu düzeltebilmeniz için uygulamadan çıkılacaktır.",
+    "configLoadFailedMessage": "Yapılandırma dosyası okunamıyor:\n{{path}}\n\nHata ayrıntıları:\n{{detail}}\n\nLütfen dosyayı ve izinleri kontrol edin veya aynı dizindeki backups klasöründeki bir yedekten geri yükleyin.\n\nBu sorunu düzeltebilmeniz için uygulamadan çıkılacaktır.",
     "frontendCrashTitle": "Arayüzde bir şeyler ters gitti",
     "frontendCrashMessage": "Hatayı uygulama tanılama günlüğüne yazma girişiminde bulunuldu. Arayüzü yeniden yükleyin ve sorun devam ederse sorunu açarken günlüğü ekleyin.",
     "reloadInterface": "Arayüzü yeniden yükle"
@@ -4181,6 +4193,7 @@
         "daemon": "CLI: kodeksi yeniden açmak yeterli değil; arka plan arka plan programının yeniden başlatılması gerekiyor.",
         "others": "Masaüstü uygulaması: tamamen çıkın ve yeniden açın (macOS'de ⌘Q; pencereyi kapatmak yeterli değildir). Editör uzantıları: editör penceresini yeniden açın.",
         "restart": "Codex arka plan programını yeniden başlatın",
+        "restartDesktop": "Codex masaüstünü yeniden başlat",
         "confirmTitle": "Codex arka plan programı yeniden başlatılsın mı?",
         "confirmMessage": "Terminallerinizdeki her kodeks oturumu bu arka plan programını paylaşır, dolayısıyla yürütülen görevler kesintiye uğrayacaktır. Mevcut hesabı ve model listesini yüklemek için kodeksi daha sonra yeniden açın.",
         "confirm": "Yeniden başlat",
@@ -4694,6 +4707,7 @@
     "dshDesktopHelp": "DeepSeek Harness Desktop, birlikte gelen dsh CLI ile birlikte kendini günceller; buradan kurulamaz veya kaldırılamaz. ~/.dsh altındaki yapılandırma, MCP, Skills ve istem ayarlarını DeepSeek Harness CLI ile ve kenar çubuğundaki aynı DeepSeek Harness girişini paylaşır; bu girişi yukarıdaki DeepSeek Harness satırının anahtarı gösterir veya gizler. Yükleyiciyle kurulmamış kopyalar (örneğin arşivden çıkarılıp doğrudan çalıştırılanlar) \"Algılanamadı\" olarak görünebilir; bu, yapılandırmayı etkilemez.",
     "zcodeHelp": "ZCode bir masaüstü uygulamasıdır; buradan kurulamaz veya güncellenemez, kendini günceller. CC Switch ona yapılandırma dosyası (~/.zcode/v2/provider_config.json) üzerinden bağlanır.",
     "otherInstalls": "{{count}} daha fazla yükleme",
+    "otherInstallsUpdatable": "{{count}} daha fazla yükleme ({{updatable}} güncellenebilir)",
     "installsFound": "{{count}} kurulum bulundu"
   },
   "appPage": {
@@ -4707,7 +4721,16 @@
     "openclawConfig": "Yapılandırma",
     "memory": "Bellek",
     "webUi": "Web kullanıcı arayüzü",
-    "viewUsage": "Bu uygulamanın kullanımını görüntüle"
+    "viewUsage": "Bu uygulamanın kullanımını görüntüle",
+    "desktopApp": {
+      "restartApp": "Uygulamayı yeniden başlat",
+      "restarted": "{{name}} yeniden başlatıldı",
+      "restartFailed": "{{name}} yeniden başlatılamadı: {{error}}",
+      "confirmRestartTitle": "{{name}} yeniden başlatılsın mı?",
+      "confirmRestartMessage": "{{name}} kapatıldığında çalışan görevler kesintiye uğrar. Şimdi devam edip yeniden başlatılsın mı?",
+      "confirmRestart": "Yeniden başlat",
+      "dontAskAgain": "Tekrar sorma"
+    }
   },
   "mode": {
     "tabsLabel": "Bağlantı modu",
