@@ -1084,6 +1084,8 @@
         "hintPromptsTooltip": "CC Switch Prompts 已同步此檔案；若已在 Prompts 中啟用項目，下載快照時會被覆蓋。",
         "hintMcp": "MCP 已同步",
         "hintMcpTooltip": "CC Switch MCP 已同步此檔案；下載快照時已啟用的 MCP 設定會寫回此檔案。",
+        "hintUserFieldsOnly": "僅同步使用者欄位",
+        "hintUserFieldsOnlyTooltip": "上傳時自動剝離金鑰、模型與代理等託管欄位，下載時僅合併 hooks、環境變數等使用者設定，不影響本機供應商與代理設定。",
         "hintBuiltinConfig": "含內建同步項",
         "hintBuiltinConfigTooltip": "CC Switch 會向此檔案同步供應商或 MCP 設定；仍可依需求勾選以同步其他欄位，但託管欄位會被覆蓋。"
       }

@@ -1084,6 +1084,8 @@
         "hintPromptsTooltip": "Synced by CC Switch Prompts. If a prompt is enabled for this app, snapshot restores will overwrite this file.",
         "hintMcp": "Synced by MCP",
         "hintMcpTooltip": "Synced by CC Switch MCP. Snapshot restores will project enabled MCP servers back into this file.",
+        "hintUserFieldsOnly": "사용자 필드만 동기화",
+        "hintUserFieldsOnlyTooltip": "업로드 시 공급자 키, 모델, 프록시 등 관리 필드를 자동으로 제외하고 다운로드 시 hooks, 환경 변수 등 사용자 설정만 병합하여 로컬 공급자 및 프록시 상태에 영향을 주지 않습니다.",
         "hintBuiltinConfig": "Includes built-in sync",
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       }

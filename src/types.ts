@@ -453,7 +453,11 @@ export type SyncExtraBrowseDisabledReason =
   | "skills_ssot"
   | "contains_skills";
 
-export type SyncExtraBrowseManagedHint = "prompts" | "mcp" | "builtin_config";
+export type SyncExtraBrowseManagedHint =
+  | "prompts"
+  | "mcp"
+  | "user_fields_only"
+  | "builtin_config";
 
 export interface SyncExtraBrowseEntry {
   name: string;

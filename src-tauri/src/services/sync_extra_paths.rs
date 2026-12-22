@@ -9,12 +9,19 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tempfile::{tempdir, Builder, TempDir};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 use zip::write::SimpleFileOptions;
 use zip::DateTime;
 
 use crate::app_config::AppType;
 use crate::error::AppError;
+use crate::live::floor;
+use crate::live::patch::dotenv::DotenvPatch;
+use crate::live::patch::json::{self as patch_json, JsonPatch};
+use crate::live::patch::toml as patch_toml;
+use crate::live::patch::{KeyPath, LivePatch};
 use crate::services::skill::SkillService;
 use crate::services::sync_protocol::{
     io_context_localized, localized, MAX_SYNC_ARTIFACT_BYTES, REMOTE_EXTRA_ZIP,
@@ -322,6 +329,7 @@ pub enum SyncExtraBrowseDisabledReason {
 pub enum SyncExtraBrowseManagedHint {
     Prompts,
     Mcp,
+    UserFieldsOnly,
     BuiltinConfig,
 }
 
@@ -356,6 +364,7 @@ pub struct SyncExtraBrowseResult {
 struct ManagedFileHints {
     prompts: Vec<PathBuf>,
     mcp: Vec<PathBuf>,
+    user_fields_only: Vec<PathBuf>,
     builtin_config: Vec<PathBuf>,
 }
 
@@ -369,6 +378,11 @@ impl ManagedFileHints {
                 .collect(),
             mcp: self
                 .mcp
+                .iter()
+                .map(|p| canonical_or_normalized_path(p))
+                .collect(),
+            user_fields_only: self
+                .user_fields_only
                 .iter()
                 .map(|p| canonical_or_normalized_path(p))
                 .collect(),
@@ -386,6 +400,12 @@ impl ManagedFileHints {
         } else if self.mcp.iter().any(|p| paths_equal(canonical_entry, p)) {
             Some(SyncExtraBrowseManagedHint::Mcp)
         } else if self
+            .user_fields_only
+            .iter()
+            .any(|p| paths_equal(canonical_entry, p))
+        {
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        } else if self
             .builtin_config
             .iter()
             .any(|p| paths_equal(canonical_entry, p))
@@ -395,6 +415,76 @@ impl ManagedFileHints {
             None
         }
     }
+}
+
+/// 受 4.0 精准写入引擎管理的客户端主配置文件类型。
+///
+/// 上传打包时自动剥离 CC Switch 托管的供应商/代理关键字段与独有字段，仅同步用户级配置
+/// （如 `hooks`、普通环境变量、`permissions`、`statusLine` 等）；还原下载时以分域合并方式
+/// 写回，确保本机供应商凭据与代理接管契约不被覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedConfigKind {
+    ClaudeSettingsJson,
+    CodexConfigToml,
+    GeminiSettingsJson,
+    GeminiDotenv,
+    GrokConfigToml,
+    AgyConfigJson,
+}
+
+#[derive(Debug, Clone)]
+struct ManagedConfigRule {
+    path: PathBuf,
+    kind: ManagedConfigKind,
+}
+
+fn collect_managed_config_rules() -> Vec<ManagedConfigRule> {
+    vec![
+        ManagedConfigRule {
+            path: crate::config::get_claude_settings_path(),
+            kind: ManagedConfigKind::ClaudeSettingsJson,
+        },
+        ManagedConfigRule {
+            path: crate::codex_config::get_codex_config_path(),
+            kind: ManagedConfigKind::CodexConfigToml,
+        },
+        ManagedConfigRule {
+            path: crate::gemini_config::get_gemini_settings_path(),
+            kind: ManagedConfigKind::GeminiSettingsJson,
+        },
+        ManagedConfigRule {
+            path: crate::gemini_config::get_gemini_env_path(),
+            kind: ManagedConfigKind::GeminiDotenv,
+        },
+        ManagedConfigRule {
+            path: crate::grok_config::get_grok_config_path(),
+            kind: ManagedConfigKind::GrokConfigToml,
+        },
+        ManagedConfigRule {
+            path: crate::agy_config::gateway_config_path(),
+            kind: ManagedConfigKind::AgyConfigJson,
+        },
+    ]
+}
+
+fn normalize_managed_config_rules(rules: &[ManagedConfigRule]) -> Vec<ManagedConfigRule> {
+    rules
+        .iter()
+        .map(|rule| ManagedConfigRule {
+            path: canonical_or_normalized_path(&rule.path),
+            kind: rule.kind,
+        })
+        .collect()
+}
+
+fn find_managed_config_kind(
+    canonical_path: &Path,
+    rules: &[ManagedConfigRule],
+) -> Option<ManagedConfigKind> {
+    rules
+        .iter()
+        .find(|rule| paths_equal(canonical_path, &rule.path))
+        .map(|rule| rule.kind)
 }
 
 /// 收集全部由 CC Switch Skills 同步管理的目录（SSOT 目录 + 各应用 `skills/` 投影目录）。
@@ -475,13 +565,13 @@ fn collect_managed_file_hints() -> ManagedFileHints {
         mcp.push(dir.join("mcp.json"));
     }
 
+    let user_fields_only: Vec<PathBuf> = collect_managed_config_rules()
+        .into_iter()
+        .map(|rule| rule.path)
+        .collect();
+
     let mut builtin_config = vec![
-        crate::config::get_claude_settings_path(),
-        crate::codex_config::get_codex_config_path(),
         crate::codex_config::get_codex_auth_path(),
-        crate::gemini_config::get_gemini_settings_path(),
-        crate::gemini_config::get_gemini_env_path(),
-        crate::grok_config::get_grok_config_path(),
         crate::openclaw_config::get_openclaw_config_path(),
         crate::hermes_config::get_hermes_config_path(),
         crate::copilot_config::settings_path(),
@@ -502,6 +592,7 @@ fn collect_managed_file_hints() -> ManagedFileHints {
     ManagedFileHints {
         prompts,
         mcp,
+        user_fields_only,
         builtin_config,
     }
 }
@@ -1075,19 +1166,32 @@ pub(crate) fn zip_extra_paths(
     dest_path: &Path,
 ) -> Result<bool, AppError> {
     let managed_skills_dirs = collect_managed_skills_dirs();
-    zip_extra_paths_with_roots(
+    let managed_configs = collect_managed_config_rules();
+    zip_extra_paths_with_rules(
         entries,
         dest_path,
         |root| root.resolve_dir(),
         &managed_skills_dirs,
+        &managed_configs,
     )
 }
 
+#[cfg(test)]
 fn zip_extra_paths_with_roots(
+    entries: &[SyncExtraPathEntry],
+    dest_path: &Path,
+    resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_skills_dirs: &[PathBuf],
+) -> Result<bool, AppError> {
+    zip_extra_paths_with_rules(entries, dest_path, resolve_root, managed_skills_dirs, &[])
+}
+
+fn zip_extra_paths_with_rules(
     entries: &[SyncExtraPathEntry],
     dest_path: &Path,
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     managed_skills_dirs: &[PathBuf],
+    managed_configs: &[ManagedConfigRule],
 ) -> Result<bool, AppError> {
     let mut enabled: Vec<&SyncExtraPathEntry> = entries.iter().filter(|e| e.enabled).collect();
     if enabled.is_empty() {
@@ -1099,6 +1203,7 @@ fn zip_extra_paths_with_roots(
         .iter()
         .map(|dir| canonical_or_normalized_path(dir))
         .collect();
+    let normalized_configs = normalize_managed_config_rules(managed_configs);
     let mut plans: Vec<PlannedZipEntry<'_>> = Vec::new();
 
     for entry in enabled {
@@ -1213,14 +1318,17 @@ fn zip_extra_paths_with_roots(
                 options,
                 &mut visited,
                 &mut state,
+                &normalized_configs,
             )?;
         } else {
             write_regular_file_to_zip(
                 &plan.target,
+                &plan.canonical_target,
                 &archive_prefix,
                 &mut writer,
                 options,
                 &mut state,
+                &normalized_configs,
             )?;
         }
     }
@@ -1272,6 +1380,7 @@ fn zip_extra_dir_recursive(
     options: SimpleFileOptions,
     visited: &mut HashSet<PathBuf>,
     state: &mut ZipBudgetState,
+    managed_configs: &[ManagedConfigRule],
 ) -> Result<(), AppError> {
     let mut entries: Vec<_> = fs::read_dir(current_dir)
         .map_err(|e| AppError::io(current_dir, e))?
@@ -1348,9 +1457,19 @@ fn zip_extra_dir_recursive(
                 options,
                 visited,
                 state,
+                managed_configs,
             )?;
         } else if file_type.is_file() {
-            write_regular_file_to_zip(&path, &entry_archive_path, writer, options, state)?;
+            let canonical_file = canonical_or_normalized_path(&path);
+            write_regular_file_to_zip(
+                &path,
+                &canonical_file,
+                &entry_archive_path,
+                writer,
+                options,
+                state,
+                managed_configs,
+            )?;
         }
     }
 
@@ -1359,11 +1478,46 @@ fn zip_extra_dir_recursive(
 
 fn write_regular_file_to_zip(
     path: &Path,
+    canonical_path: &Path,
     archive_name: &str,
     writer: &mut zip::ZipWriter<fs::File>,
     options: SimpleFileOptions,
     state: &mut ZipBudgetState,
+    managed_configs: &[ManagedConfigRule],
 ) -> Result<(), AppError> {
+    if let Some(kind) = find_managed_config_kind(canonical_path, managed_configs) {
+        let meta = fs::metadata(path).map_err(|e| AppError::io(path, e))?;
+        if meta.len() > MAX_SYNC_ARTIFACT_BYTES {
+            let max_mb = MAX_SYNC_ARTIFACT_BYTES / 1024 / 1024;
+            return Err(localized(
+                "sync.extra_zip.too_large",
+                format!("自定义同步内容总大小超过上限（{max_mb} MB）"),
+                format!("Custom sync archive exceeds size limit ({max_mb} MB)"),
+            ));
+        }
+        let raw = fs::read(path).map_err(|e| AppError::io(path, e))?;
+        let stripped = strip_managed_config_bytes(kind, path, &raw)?;
+
+        state.record_entry()?;
+        state.record_bytes(stripped.len() as u64)?;
+        let file_options = regular_file_zip_options(path, options)?;
+        writer.start_file(archive_name, file_options).map_err(|e| {
+            zip_write_error(
+                "写入 extra.zip 文件头失败",
+                "Failed to start extra.zip file entry",
+                e,
+            )
+        })?;
+        writer.write_all(&stripped).map_err(|e| {
+            zip_write_error(
+                "写入 extra.zip 文件内容失败",
+                "Failed to write extra.zip file content",
+                e,
+            )
+        })?;
+        return Ok(());
+    }
+
     state.record_entry()?;
 
     let file_options = regular_file_zip_options(path, options)?;
@@ -1750,24 +1904,38 @@ pub(crate) fn apply_staged_extra_paths(
     entries: &[SyncExtraPathEntry],
 ) -> Result<ExtraPathsBackup, AppError> {
     let managed_skills_dirs = collect_managed_skills_dirs();
-    apply_staged_extra_paths_with_roots(
+    let managed_configs = collect_managed_config_rules();
+    apply_staged_extra_paths_with_rules(
         staged,
         entries,
         |root| root.resolve_dir(),
         &managed_skills_dirs,
+        &managed_configs,
     )
 }
 
+#[cfg(test)]
 fn apply_staged_extra_paths_with_roots(
+    staged: &StagedExtraArchive,
+    entries: &[SyncExtraPathEntry],
+    resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_skills_dirs: &[PathBuf],
+) -> Result<ExtraPathsBackup, AppError> {
+    apply_staged_extra_paths_with_rules(staged, entries, resolve_root, managed_skills_dirs, &[])
+}
+
+fn apply_staged_extra_paths_with_rules(
     staged: &StagedExtraArchive,
     entries: &[SyncExtraPathEntry],
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     managed_skills_dirs: &[PathBuf],
+    managed_configs: &[ManagedConfigRule],
 ) -> Result<ExtraPathsBackup, AppError> {
     let canonical_skills_dirs: Vec<PathBuf> = managed_skills_dirs
         .iter()
         .map(|dir| canonical_or_normalized_path(dir))
         .collect();
+    let normalized_configs = normalize_managed_config_rules(managed_configs);
     let mut plans: Vec<PlannedApplyEntry<'_>> = Vec::new();
 
     for entry in entries.iter().filter(|e| e.enabled) {
@@ -1828,7 +1996,12 @@ fn apply_staged_extra_paths_with_roots(
     };
 
     for plan in plans {
-        match replace_single_target(&plan.source, &plan.target) {
+        match replace_single_target(
+            &plan.source,
+            &plan.target,
+            &plan.canonical_target,
+            &normalized_configs,
+        ) {
             Ok(Some(applied)) => backup.targets.push(applied),
             Ok(None) => {}
             Err(err) => return Err(rollback_and_wrap_error(backup, err)),
@@ -1960,23 +2133,66 @@ fn files_are_identical(
 fn replace_single_target(
     source: &Path,
     target: &Path,
+    canonical_target: &Path,
+    managed_configs: &[ManagedConfigRule],
 ) -> Result<Option<AppliedTargetBackup>, AppError> {
     let source_meta = fs::symlink_metadata(source).map_err(|e| AppError::io(source, e))?;
-    if let Ok(target_meta) = fs::symlink_metadata(target) {
-        if is_link(target) {
-            return Err(localized(
-                "sync.extra_paths.target_symlink",
-                format!("目标路径是符号链接，已拒绝覆盖: {}", target.display()),
-                format!(
-                    "Target path is a symlink, refusing to overwrite: {}",
-                    target.display()
-                ),
-            ));
+    let existing_target_meta = match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(localized(
+                    "sync.extra_paths.target_symlink",
+                    format!("目标路径是符号链接，已拒绝覆盖: {}", target.display()),
+                    format!(
+                        "Target path is a symlink, refusing to overwrite: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            Some(meta)
         }
-        if files_are_identical(source, &source_meta, target, &target_meta) {
-            return Ok(None);
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(AppError::io(target, err)),
+    };
+
+    let managed_merged = if source_meta.is_file() {
+        if let Some(kind) = find_managed_config_kind(canonical_target, managed_configs) {
+            if existing_target_meta.as_ref().is_some_and(|m| m.is_dir()) {
+                return Err(localized(
+                    "sync.extra_paths.managed_config_invalid",
+                    format!(
+                        "受控配置文件目标路径是目录，已拒绝合并: {}",
+                        target.display()
+                    ),
+                    format!(
+                        "Managed config target path is a directory, refusing to merge: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            let remote_bytes = fs::read(source).map_err(|e| AppError::io(source, e))?;
+            let local_bytes = if existing_target_meta.is_some() {
+                Some(fs::read(target).map_err(|e| AppError::io(target, e))?)
+            } else {
+                None
+            };
+            let merged_bytes =
+                merge_managed_config_bytes(kind, target, local_bytes.as_deref(), &remote_bytes)?;
+            if local_bytes.as_deref() == Some(merged_bytes.as_slice()) {
+                return Ok(None);
+            }
+            Some(merged_bytes)
+        } else {
+            if let Some(ref target_meta) = existing_target_meta {
+                if files_are_identical(source, &source_meta, target, target_meta) {
+                    return Ok(None);
+                }
+            }
+            None
         }
-    }
+    } else {
+        None
+    };
 
     let parent = target.parent().ok_or_else(|| {
         AppError::io(
@@ -1996,8 +2212,10 @@ fn replace_single_target(
     let staged_new = transaction.path().join("new");
     let previous_path = transaction.path().join("previous");
 
-    if source_meta.is_dir() {
-        copy_dir_preserving_files(source, &staged_new)?;
+    if let Some(merged_bytes) = managed_merged {
+        write_managed_config_staged(&staged_new, &merged_bytes, existing_target_meta.as_ref())?;
+    } else if source_meta.is_dir() {
+        copy_dir_preserving_files(source, &staged_new, target, managed_configs)?;
     } else {
         fs::copy(source, &staged_new).map_err(|e| AppError::io(&staged_new, e))?;
         #[cfg(unix)]
@@ -2091,28 +2309,816 @@ fn create_missing_parents(dir: &Path) -> Result<Vec<PathBuf>, AppError> {
     Ok(missing)
 }
 
-fn copy_dir_preserving_files(src: &Path, dest: &Path) -> Result<(), AppError> {
+fn write_managed_config_staged(
+    dest: &Path,
+    bytes: &[u8],
+    existing_target_meta: Option<&fs::Metadata>,
+) -> Result<(), AppError> {
+    fs::write(dest, bytes).map_err(|e| AppError::io(dest, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = match existing_target_meta {
+            Some(meta) => meta.permissions(),
+            None => fs::Permissions::from_mode(0o600),
+        };
+        fs::set_permissions(dest, perms).map_err(|e| AppError::io(dest, e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = existing_target_meta;
+    Ok(())
+}
+
+fn copy_dir_preserving_files(
+    src: &Path,
+    dest: &Path,
+    live_target_dir: &Path,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<(), AppError> {
     fs::create_dir_all(dest).map_err(|e| AppError::io(dest, e))?;
     for entry in fs::read_dir(src).map_err(|e| AppError::io(src, e))? {
         let entry = entry.map_err(|e| AppError::io(src, e))?;
         let src_path = entry.path();
-        let dest_path = dest.join(entry.file_name());
+        let file_name = entry.file_name();
+        let dest_path = dest.join(&file_name);
+        let live_child = live_target_dir.join(&file_name);
         let meta = fs::symlink_metadata(&src_path).map_err(|e| AppError::io(&src_path, e))?;
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            copy_dir_preserving_files(&src_path, &dest_path)?;
+            copy_dir_preserving_files(&src_path, &dest_path, &live_child, managed_configs)?;
         } else {
-            fs::copy(&src_path, &dest_path).map_err(|e| AppError::io(&dest_path, e))?;
-            #[cfg(unix)]
-            {
-                fs::set_permissions(&dest_path, meta.permissions())
-                    .map_err(|e| AppError::io(&dest_path, e))?;
+            let canonical_live_child = canonical_or_normalized_path(&live_child);
+            if let Some(kind) = find_managed_config_kind(&canonical_live_child, managed_configs) {
+                let existing_meta = match fs::symlink_metadata(&live_child) {
+                    Ok(live_meta) => {
+                        if live_meta.file_type().is_symlink() {
+                            return Err(localized(
+                                "sync.extra_paths.target_symlink",
+                                format!("目标路径是符号链接，已拒绝覆盖: {}", live_child.display()),
+                                format!(
+                                    "Target path is a symlink, refusing to overwrite: {}",
+                                    live_child.display()
+                                ),
+                            ));
+                        }
+                        if live_meta.is_dir() {
+                            return Err(localized(
+                                "sync.extra_paths.managed_config_invalid",
+                                format!(
+                                    "受控配置文件目标路径是目录，已拒绝合并: {}",
+                                    live_child.display()
+                                ),
+                                format!(
+                                    "Managed config target path is a directory, refusing to merge: {}",
+                                    live_child.display()
+                                ),
+                            ));
+                        }
+                        Some(live_meta)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(AppError::io(&live_child, err)),
+                };
+                let remote_bytes = fs::read(&src_path).map_err(|e| AppError::io(&src_path, e))?;
+                let local_bytes = if existing_meta.is_some() {
+                    Some(fs::read(&live_child).map_err(|e| AppError::io(&live_child, e))?)
+                } else {
+                    None
+                };
+                let merged_bytes = merge_managed_config_bytes(
+                    kind,
+                    &live_child,
+                    local_bytes.as_deref(),
+                    &remote_bytes,
+                )?;
+                write_managed_config_staged(&dest_path, &merged_bytes, existing_meta.as_ref())?;
+            } else {
+                fs::copy(&src_path, &dest_path).map_err(|e| AppError::io(&dest_path, e))?;
+                #[cfg(unix)]
+                {
+                    fs::set_permissions(&dest_path, meta.permissions())
+                        .map_err(|e| AppError::io(&dest_path, e))?;
+                }
             }
         }
     }
     Ok(())
+}
+
+// ─── 受控配置文件剥离与分域合并 ───────────────────────────────
+
+fn managed_config_error(path: &Path, detail: impl std::fmt::Display) -> AppError {
+    localized(
+        "sync.extra_paths.managed_config_invalid",
+        format!("无法处理受控配置文件 {}: {detail}", path.display()),
+        format!(
+            "Failed to process managed config file {}: {detail}",
+            path.display()
+        ),
+    )
+}
+
+fn managed_config_shape_error(path: &Path, zh: &str, en: &str) -> AppError {
+    localized(
+        "sync.extra_paths.managed_config_invalid",
+        format!("无法处理受控配置文件 {}: {zh}", path.display()),
+        format!(
+            "Failed to process managed config file {}: {en}",
+            path.display()
+        ),
+    )
+}
+
+fn strip_managed_config_bytes(
+    kind: ManagedConfigKind,
+    path: &Path,
+    raw: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    match kind {
+        ManagedConfigKind::ClaudeSettingsJson => strip_claude_settings_json(path, raw),
+        ManagedConfigKind::CodexConfigToml => strip_codex_config_toml(path, raw),
+        ManagedConfigKind::GeminiSettingsJson => strip_gemini_settings_json(path, raw),
+        ManagedConfigKind::GeminiDotenv => strip_gemini_dotenv(path, raw),
+        ManagedConfigKind::GrokConfigToml => strip_grok_config_toml(path, raw),
+        ManagedConfigKind::AgyConfigJson => strip_agy_config_json(path, raw),
+    }
+}
+
+fn merge_managed_config_bytes(
+    kind: ManagedConfigKind,
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    match kind {
+        ManagedConfigKind::ClaudeSettingsJson => {
+            merge_claude_settings_json(path, local_bytes, remote_bytes)
+        }
+        ManagedConfigKind::CodexConfigToml => {
+            merge_codex_config_toml(path, local_bytes, remote_bytes)
+        }
+        ManagedConfigKind::GeminiSettingsJson => {
+            merge_gemini_settings_json(path, local_bytes, remote_bytes)
+        }
+        ManagedConfigKind::GeminiDotenv => merge_gemini_dotenv(path, local_bytes, remote_bytes),
+        ManagedConfigKind::GrokConfigToml => {
+            merge_grok_config_toml(path, local_bytes, remote_bytes)
+        }
+        ManagedConfigKind::AgyConfigJson => merge_agy_config_json(path, local_bytes, remote_bytes),
+    }
+}
+
+fn serialize_pretty_json_deterministic(doc: &Value) -> Result<Vec<u8>, AppError> {
+    let mut out =
+        serde_json::to_vec_pretty(doc).map_err(|e| AppError::JsonSerialize { source: e })?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+fn has_non_whitespace_bytes(bytes: Option<&[u8]>) -> bool {
+    bytes.is_some_and(|raw| !raw.iter().all(u8::is_ascii_whitespace))
+}
+
+fn serialize_json_preserving_local_style(
+    path: &Path,
+    doc: &Value,
+    local_bytes: Option<&[u8]>,
+    local_style: &patch_json::JsonStyle,
+) -> Result<Vec<u8>, AppError> {
+    if has_non_whitespace_bytes(local_bytes) {
+        patch_json::serialize(path, doc, local_style).map_err(|e| managed_config_error(path, e))
+    } else {
+        serialize_pretty_json_deterministic(doc)
+    }
+}
+
+fn is_claude_managed_top(key: &str) -> bool {
+    floor::claude_floor_top(key)
+}
+
+fn is_claude_managed_env(key: &str) -> bool {
+    floor::claude_floor_env(key) || floor::claude_exclusive_env(key)
+}
+
+fn validate_claude_env_shape(path: &Path, doc: &Value) -> Result<(), AppError> {
+    if let Some(env) = doc.get("env") {
+        if !env.is_object() && !env.is_null() {
+            return Err(managed_config_shape_error(
+                path,
+                "env 字段必须是 JSON 对象",
+                "env must be a JSON object",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn strip_claude_settings_json(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+    let (mut doc, _) =
+        patch_json::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
+    validate_claude_env_shape(path, &doc)?;
+
+    if let Some(root) = doc.as_object_mut() {
+        let managed_top: Vec<String> = root
+            .keys()
+            .filter(|key| is_claude_managed_top(key))
+            .cloned()
+            .collect();
+        for key in managed_top {
+            root.shift_remove(&key);
+        }
+
+        let remove_env = match root.get_mut("env") {
+            Some(Value::Object(env_map)) => {
+                let managed_env: Vec<String> = env_map
+                    .keys()
+                    .filter(|key| is_claude_managed_env(key))
+                    .cloned()
+                    .collect();
+                for key in managed_env {
+                    env_map.shift_remove(&key);
+                }
+                env_map.is_empty()
+            }
+            Some(Value::Null) => true,
+            _ => false,
+        };
+        if remove_env {
+            root.shift_remove("env");
+        }
+    }
+
+    serialize_pretty_json_deterministic(&doc)
+}
+
+fn merge_claude_settings_json(
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let (mut local_doc, local_style) =
+        patch_json::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
+    let (remote_doc, _) =
+        patch_json::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
+    validate_claude_env_shape(path, &local_doc)?;
+    validate_claude_env_shape(path, &remote_doc)?;
+
+    let remote_root = remote_doc.as_object().ok_or_else(|| {
+        managed_config_shape_error(
+            path,
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+    let local_root = local_doc.as_object_mut().ok_or_else(|| {
+        managed_config_shape_error(
+            path,
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+
+    let remote_top_user: Vec<(String, Value)> = remote_root
+        .iter()
+        .filter(|(key, _)| key.as_str() != "env" && !is_claude_managed_top(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let remote_top_keys: HashSet<&str> = remote_top_user
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+
+    let obsolete_top: Vec<String> = local_root
+        .keys()
+        .filter(|key| {
+            key.as_str() != "env"
+                && !is_claude_managed_top(key)
+                && !remote_top_keys.contains(key.as_str())
+        })
+        .cloned()
+        .collect();
+    for key in obsolete_top {
+        local_root.shift_remove(&key);
+    }
+    for (key, value) in remote_top_user {
+        match local_root.get_mut(&key) {
+            Some(slot) => *slot = value,
+            None => {
+                local_root.insert(key, value);
+            }
+        }
+    }
+
+    let remote_env_user: Vec<(String, Value)> = remote_root
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|env_map| {
+            env_map
+                .iter()
+                .filter(|(key, _)| !is_claude_managed_env(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let remote_env_keys: HashSet<&str> = remote_env_user
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+
+    if let Some(Value::Object(local_env)) = local_root.get_mut("env") {
+        let obsolete_env: Vec<String> = local_env
+            .keys()
+            .filter(|key| !is_claude_managed_env(key) && !remote_env_keys.contains(key.as_str()))
+            .cloned()
+            .collect();
+        for key in obsolete_env {
+            local_env.shift_remove(&key);
+        }
+        for (key, value) in remote_env_user {
+            match local_env.get_mut(&key) {
+                Some(slot) => *slot = value,
+                None => {
+                    local_env.insert(key, value);
+                }
+            }
+        }
+        if local_env.is_empty() {
+            local_root.shift_remove("env");
+        }
+    } else if !remote_env_user.is_empty() {
+        let mut new_env = Map::new();
+        for (key, value) in remote_env_user {
+            new_env.insert(key, value);
+        }
+        local_root.insert("env".to_string(), Value::Object(new_env));
+    } else if local_root.get("env").is_some_and(Value::is_null) {
+        local_root.shift_remove("env");
+    }
+
+    serialize_json_preserving_local_style(path, &local_doc, local_bytes, &local_style)
+}
+
+fn is_agy_managed_top(key: &str) -> bool {
+    floor::agy_floor_top(key) || floor::AGY_EXCLUSIVE_TOP.contains(&key)
+}
+
+fn strip_agy_config_json(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+    let (mut doc, _) =
+        patch_json::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
+    if let Some(root) = doc.as_object_mut() {
+        let managed: Vec<String> = root
+            .keys()
+            .filter(|key| is_agy_managed_top(key))
+            .cloned()
+            .collect();
+        for key in managed {
+            root.shift_remove(&key);
+        }
+    }
+    serialize_pretty_json_deterministic(&doc)
+}
+
+fn merge_agy_config_json(
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let (mut local_doc, local_style) =
+        patch_json::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
+    let (remote_doc, _) =
+        patch_json::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
+
+    let remote_root = remote_doc.as_object().ok_or_else(|| {
+        managed_config_shape_error(
+            path,
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+    let local_root = local_doc.as_object_mut().ok_or_else(|| {
+        managed_config_shape_error(
+            path,
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+
+    let remote_user: Vec<(String, Value)> = remote_root
+        .iter()
+        .filter(|(key, _)| !is_agy_managed_top(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let remote_keys: HashSet<&str> = remote_user.iter().map(|(key, _)| key.as_str()).collect();
+
+    let obsolete: Vec<String> = local_root
+        .keys()
+        .filter(|key| !is_agy_managed_top(key) && !remote_keys.contains(key.as_str()))
+        .cloned()
+        .collect();
+    for key in obsolete {
+        local_root.shift_remove(&key);
+    }
+    for (key, value) in remote_user {
+        match local_root.get_mut(&key) {
+            Some(slot) => *slot = value,
+            None => {
+                local_root.insert(key, value);
+            }
+        }
+    }
+
+    serialize_json_preserving_local_style(path, &local_doc, local_bytes, &local_style)
+}
+
+fn extract_json_nested_path(doc: &Value, segments: &[&str]) -> Option<Value> {
+    segments
+        .iter()
+        .try_fold(doc, |current, segment| current.get(*segment))
+        .cloned()
+}
+
+fn remove_json_nested_path(doc: &mut Value, segments: &[&str]) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        return false;
+    };
+    let Some(map) = doc.as_object_mut() else {
+        return false;
+    };
+    if rest.is_empty() {
+        map.shift_remove(*first).is_some()
+    } else if let Some(child) = map.get_mut(*first) {
+        let removed = remove_json_nested_path(child, rest);
+        if removed && child.as_object().is_some_and(Map::is_empty) {
+            map.shift_remove(*first);
+        }
+        removed
+    } else {
+        false
+    }
+}
+
+fn strip_gemini_settings_json(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+    let (mut doc, _) =
+        patch_json::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
+    for segments in floor::GEMINI_FLOOR_SETTINGS {
+        remove_json_nested_path(&mut doc, segments);
+    }
+    serialize_pretty_json_deterministic(&doc)
+}
+
+fn merge_gemini_settings_json(
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let (local_doc, local_style) =
+        patch_json::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
+    let (mut merged, _) =
+        patch_json::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
+
+    let mut preserved = Vec::new();
+    for segments in floor::GEMINI_FLOOR_SETTINGS {
+        if let Some(value) = extract_json_nested_path(&local_doc, segments) {
+            preserved.push((KeyPath::new(segments), value));
+        }
+        remove_json_nested_path(&mut merged, segments);
+    }
+
+    if !preserved.is_empty() {
+        let patch = JsonPatch {
+            set: preserved,
+            ..JsonPatch::default()
+        };
+        patch
+            .apply_to(path, &mut merged)
+            .map_err(|e| managed_config_error(path, e))?;
+    }
+
+    serialize_json_preserving_local_style(path, &merged, local_bytes, &local_style)
+}
+
+fn parse_dotenv_key(raw: &str) -> Option<&str> {
+    let line = raw.trim_start();
+    if line.starts_with('#') {
+        return None;
+    }
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim();
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(key)
+}
+
+fn split_dotenv_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+fn strip_gemini_dotenv(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+    let text = std::str::from_utf8(raw).map_err(|e| managed_config_error(path, e))?;
+    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let patch = DotenvPatch {
+        clear: Some(floor::gemini_floor_env),
+        ..DotenvPatch::default()
+    };
+    let stripped = patch
+        .apply(path, Some(without_bom.as_bytes()))
+        .map_err(|e| managed_config_error(path, e))?;
+    let text = String::from_utf8(stripped).map_err(|e| managed_config_error(path, e))?;
+    Ok(text.replace("\r\n", "\n").into_bytes())
+}
+
+fn merge_gemini_dotenv(
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let raw_local_text = match local_bytes {
+        Some(bytes) => std::str::from_utf8(bytes).map_err(|e| managed_config_error(path, e))?,
+        None => "",
+    };
+    let (local_bom, local_text) = match raw_local_text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw_local_text),
+    };
+    let crlf = local_text.contains("\r\n");
+    let trailing_newline =
+        local_bytes.is_none() || local_text.is_empty() || local_text.ends_with('\n');
+
+    let local_managed_lines: Vec<String> = split_dotenv_lines(local_text)
+        .into_iter()
+        .filter(|line| parse_dotenv_key(line).is_some_and(floor::gemini_floor_env))
+        .collect();
+
+    let raw_remote_text =
+        std::str::from_utf8(remote_bytes).map_err(|e| managed_config_error(path, e))?;
+    let remote_no_bom = raw_remote_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_remote_text);
+    let stripped_remote = DotenvPatch {
+        clear: Some(floor::gemini_floor_env),
+        ..DotenvPatch::default()
+    }
+    .apply(path, Some(remote_no_bom.as_bytes()))
+    .map_err(|e| managed_config_error(path, e))?;
+    let remote_text =
+        std::str::from_utf8(&stripped_remote).map_err(|e| managed_config_error(path, e))?;
+
+    let mut merged_lines = split_dotenv_lines(remote_text);
+    merged_lines.extend(local_managed_lines);
+
+    if merged_lines.is_empty() {
+        return Ok(if local_bom {
+            "\u{feff}".as_bytes().to_vec()
+        } else {
+            Vec::new()
+        });
+    }
+    let separator = if crlf { "\r\n" } else { "\n" };
+    let mut out = if local_bom {
+        String::from("\u{feff}")
+    } else {
+        String::new()
+    };
+    out.push_str(&merged_lines.join(separator));
+    if trailing_newline {
+        out.push_str(separator);
+    }
+    Ok(out.into_bytes())
+}
+
+fn normalize_toml_line_endings(text: String, crlf: bool) -> Vec<u8> {
+    let lf = text.replace("\r\n", "\n");
+    if crlf {
+        lf.replace('\n', "\r\n").into_bytes()
+    } else {
+        lf.into_bytes()
+    }
+}
+
+fn copy_toml_table_without_positions(source: &Table) -> Table {
+    let mut table = Table::new();
+    let only_subtables = !source.is_empty()
+        && source
+            .iter()
+            .all(|(_, item)| matches!(item, Item::Table(_) | Item::ArrayOfTables(_)));
+    table.set_implicit(only_subtables);
+    for (key, item) in source.iter() {
+        let copied = copy_toml_item_without_positions(item);
+        if !copied.is_none() {
+            table.insert(key, copied);
+        }
+    }
+    table
+}
+
+fn copy_toml_item_without_positions(item: &Item) -> Item {
+    match item {
+        Item::Value(value) => {
+            let mut value = value.clone();
+            value.decor_mut().clear();
+            Item::Value(value)
+        }
+        Item::Table(sub) => Item::Table(copy_toml_table_without_positions(sub)),
+        Item::ArrayOfTables(array) => {
+            let mut copy = ArrayOfTables::new();
+            for sub in array.iter() {
+                copy.push(copy_toml_table_without_positions(sub));
+            }
+            Item::ArrayOfTables(copy)
+        }
+        Item::None => Item::None,
+    }
+}
+
+fn extract_toml_nested_path(root: &Table, segments: &[&str]) -> Option<Item> {
+    let (last, parents) = segments.split_last()?;
+    let mut current: &dyn TableLike = root;
+    for segment in parents {
+        current = current.get(*segment)?.as_table_like()?;
+    }
+    let item = current.get(*last)?;
+    let copied = copy_toml_item_without_positions(item);
+    (!copied.is_none()).then_some(copied)
+}
+
+fn remove_toml_nested_path_in_table(table: &mut dyn TableLike, segments: &[&str]) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        table.remove(*first).is_some()
+    } else {
+        let (removed, empty_child) = match table.get_mut(*first) {
+            Some(item) => match item.as_table_like_mut() {
+                Some(child) => {
+                    let removed = remove_toml_nested_path_in_table(child, rest);
+                    (removed, child.is_empty())
+                }
+                None => (false, false),
+            },
+            None => (false, false),
+        };
+        if removed && empty_child {
+            table.remove(*first);
+        }
+        removed
+    }
+}
+
+fn set_toml_nested_path(
+    path: &Path,
+    root: &mut Table,
+    segments: &[&str],
+    value: Item,
+) -> Result<(), AppError> {
+    let Some((last, parents)) = segments.split_last() else {
+        return Ok(());
+    };
+    let mut current: &mut dyn TableLike = root;
+    for (depth, segment) in parents.iter().enumerate() {
+        if !current.contains_key(*segment) {
+            let mut table = Table::new();
+            table.set_implicit(depth + 1 < parents.len());
+            current.insert(*segment, Item::Table(table));
+        }
+        current = current
+            .get_mut(*segment)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| {
+                let key = segments[..=depth].join(".");
+                managed_config_shape_error(
+                    path,
+                    &format!("{key} 不是 TOML 表"),
+                    &format!("{key} is not a TOML table"),
+                )
+            })?;
+    }
+    current.insert(*last, value);
+    Ok(())
+}
+
+fn is_codex_managed_top(key: &str) -> bool {
+    floor::CODEX_FLOOR_TOP.contains(&key)
+        || floor::CODEX_EXCLUSIVE_TOP.contains(&key)
+        || key == "model_providers"
+}
+
+fn strip_codex_doc(doc: &mut DocumentMut) {
+    let top_keys: Vec<String> = doc
+        .as_table()
+        .iter()
+        .map(|(key, _)| key.to_string())
+        .filter(|key| is_codex_managed_top(key))
+        .collect();
+    for key in top_keys {
+        doc.as_table_mut().remove(&key);
+    }
+    for segments in floor::CODEX_FLOOR_NESTED {
+        remove_toml_nested_path_in_table(doc.as_table_mut(), segments);
+    }
+}
+
+fn strip_codex_config_toml(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+    let mut doc = patch_toml::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
+    strip_codex_doc(&mut doc);
+    Ok(normalize_toml_line_endings(doc.to_string(), false))
+}
+
+fn merge_codex_config_toml(
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let local_crlf = local_bytes
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .is_some_and(|text| text.contains("\r\n"));
+    let local_doc =
+        patch_toml::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
+    let mut merged =
+        patch_toml::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
+
+    let mut preserved_top: Vec<(String, Item)> = Vec::new();
+    for (key, item) in local_doc.as_table().iter() {
+        if is_codex_managed_top(key) {
+            let copied = copy_toml_item_without_positions(item);
+            if !copied.is_none() {
+                preserved_top.push((key.to_string(), copied));
+            }
+        }
+    }
+    let mut preserved_nested: Vec<(&[&str], Item)> = Vec::new();
+    for segments in floor::CODEX_FLOOR_NESTED {
+        if let Some(item) = extract_toml_nested_path(local_doc.as_table(), segments) {
+            preserved_nested.push((segments, item));
+        }
+    }
+
+    strip_codex_doc(&mut merged);
+
+    for (key, item) in preserved_top {
+        merged.as_table_mut().insert(&key, item);
+    }
+    for (segments, item) in preserved_nested {
+        set_toml_nested_path(path, merged.as_table_mut(), segments, item)?;
+    }
+
+    Ok(normalize_toml_line_endings(merged.to_string(), local_crlf))
+}
+
+fn strip_grok_doc(doc: &mut DocumentMut) {
+    doc.as_table_mut().remove("model");
+    remove_toml_nested_path_in_table(doc.as_table_mut(), &["models", "default"]);
+}
+
+fn strip_grok_config_toml(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+    let mut doc = patch_toml::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
+    strip_grok_doc(&mut doc);
+    Ok(normalize_toml_line_endings(doc.to_string(), false))
+}
+
+fn merge_grok_config_toml(
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let local_crlf = local_bytes
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .is_some_and(|text| text.contains("\r\n"));
+    let local_doc =
+        patch_toml::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
+    let mut merged =
+        patch_toml::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
+
+    let preserved_model = local_doc
+        .as_table()
+        .get("model")
+        .map(copy_toml_item_without_positions)
+        .filter(|item| !item.is_none());
+    let preserved_default = extract_toml_nested_path(local_doc.as_table(), &["models", "default"]);
+
+    strip_grok_doc(&mut merged);
+
+    if let Some(default_item) = preserved_default {
+        set_toml_nested_path(
+            path,
+            merged.as_table_mut(),
+            &["models", "default"],
+            default_item,
+        )?;
+    }
+    if let Some(model_item) = preserved_model {
+        merged.as_table_mut().insert("model", model_item);
+    }
+
+    Ok(normalize_toml_line_endings(merged.to_string(), local_crlf))
 }
 
 // ─── 路径与文件辅助函数 ───────────────────────────────────────
@@ -3419,7 +4425,8 @@ mod tests {
                 gemini_dir.join("config/AGENTS.md"),
             ],
             mcp: vec![gemini_dir.join("config/mcp_config.json")],
-            builtin_config: vec![gemini_dir.join("settings.json")],
+            user_fields_only: vec![gemini_dir.join("settings.json")],
+            builtin_config: vec![gemini_dir.join("config/hooks.json")],
         };
 
         // 根目录：skills 直接禁用为 SkillsSsot；config 包含下级 skills 标为 ContainsSkills；文件标对应 hint 且仍可选
@@ -3465,14 +4472,14 @@ mod tests {
         assert!(settings_entry.selectable);
         assert_eq!(
             settings_entry.managed_hint,
-            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
         );
 
         let custom_entry = find(&root_listing, "custom.txt");
         assert!(custom_entry.selectable);
         assert_eq!(custom_entry.managed_hint, None);
 
-        // 进入 config 后，可勾选内部非 skills 文件并正确标注 Prompts / MCP 提示，skills 本身被禁选
+        // 进入 config 后，可勾选内部非 skills 文件并正确标注 Prompts / MCP / BuiltinConfig 提示，skills 本身被禁选
         let sub_listing = list_sync_extra_root_entries_with_root(
             SyncExtraRoot::Gemini,
             Some("config"),
@@ -3494,7 +4501,10 @@ mod tests {
             Some(SyncExtraBrowseManagedHint::Mcp)
         );
         assert!(find(&sub_listing, "hooks.json").selectable);
-        assert_eq!(find(&sub_listing, "hooks.json").managed_hint, None);
+        assert_eq!(
+            find(&sub_listing, "hooks.json").managed_hint,
+            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+        );
     }
 
     #[test]
@@ -3652,11 +4662,757 @@ mod tests {
             canonical_or_normalized_path(&crate::config::get_claude_settings_path());
         assert_eq!(
             hints.classify(&claude_settings),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let codex_config =
+            canonical_or_normalized_path(&crate::codex_config::get_codex_config_path());
+        assert_eq!(
+            hints.classify(&codex_config),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let codex_auth = canonical_or_normalized_path(&crate::codex_config::get_codex_auth_path());
+        assert_eq!(
+            hints.classify(&codex_auth),
             Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+        );
+        let gemini_settings =
+            canonical_or_normalized_path(&crate::gemini_config::get_gemini_settings_path());
+        assert_eq!(
+            hints.classify(&gemini_settings),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let gemini_env = canonical_or_normalized_path(&crate::gemini_config::get_gemini_env_path());
+        assert_eq!(
+            hints.classify(&gemini_env),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let grok_config = canonical_or_normalized_path(&crate::grok_config::get_grok_config_path());
+        assert_eq!(
+            hints.classify(&grok_config),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let agy_config = canonical_or_normalized_path(&crate::agy_config::gateway_config_path());
+        assert_eq!(
+            hints.classify(&agy_config),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
         );
         if let Ok(pi_dir) = SyncExtraRoot::Pi.resolve_dir() {
             let pi_prompt = canonical_or_normalized_path(&pi_dir.join("AGENTS.md"));
             assert_eq!(hints.classify(&pi_prompt), None);
         }
+    }
+
+    #[test]
+    fn claude_settings_json_strips_managed_fields_and_merges_preserving_proxy() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_claude = src_tmp.path().join(".claude");
+        let dst_claude = dst_tmp.path().join(".claude");
+        fs::create_dir_all(&src_claude).unwrap();
+        fs::create_dir_all(&dst_claude).unwrap();
+
+        let src_settings = src_claude.join("settings.json");
+        let dst_settings = dst_claude.join("settings.json");
+        fs::write(
+            &src_settings,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://src-relay.example",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-src-secret",
+                    "CLAUDE_CODE_USE_BEDROCK": "1",
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "200000",
+                    "API_TIMEOUT_MS": "300000",
+                    "CUSTOM_USER_FLAG": "enabled"
+                },
+                "model": "claude-sonnet-4-6",
+                "apiKeyHelper": "/usr/local/bin/helper",
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{ "type": "command", "command": "node ~/.claude/hooks/guard.js" }]
+                        }
+                    ]
+                },
+                "statusLine": { "type": "command", "command": "cc-status" },
+                "permissions": { "allow": ["Read"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 目标机正处于本地代理接管模式，且使用 4 空格缩进 + CRLF
+        let dst_initial = "{\r\n    \"env\": {\r\n        \"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:18888\",\r\n        \"ANTHROPIC_AUTH_TOKEN\": \"PROXY_MANAGED\",\r\n        \"CLAUDE_CODE_DISABLE_THINKING\": \"1\",\r\n        \"OBSOLETE_USER_VAR\": \"old\"\r\n    },\r\n    \"model\": \"claude-opus-4-6\",\r\n    \"obsoleteTop\": true\r\n}\r\n";
+        fs::write(&dst_settings, dst_initial).unwrap();
+
+        let entries = vec![entry(SyncExtraRoot::Claude, "settings.json", true)];
+        let src_rules = vec![ManagedConfigRule {
+            path: src_settings.clone(),
+            kind: ManagedConfigKind::ClaudeSettingsJson,
+        }];
+        let dst_rules = vec![ManagedConfigRule {
+            path: dst_settings.clone(),
+            kind: ManagedConfigKind::ClaudeSettingsJson,
+        }];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |_| Ok(src_claude.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Claude, "settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived.get("model").is_none());
+        assert!(archived.get("apiKeyHelper").is_none());
+        assert!(archived["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(archived["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert!(archived["env"].get("CLAUDE_CODE_USE_BEDROCK").is_none());
+        assert!(archived["env"]
+            .get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+            .is_none());
+        assert_eq!(archived["env"]["API_TIMEOUT_MS"], "300000");
+        assert_eq!(archived["env"]["CUSTOM_USER_FLAG"], "enabled");
+        assert!(archived["hooks"]["PreToolUse"].is_array());
+        assert_eq!(archived["statusLine"]["command"], "cc-status");
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        backup.commit();
+
+        let merged_raw = fs::read_to_string(&dst_settings).unwrap();
+        assert!(merged_raw.contains("\r\n"), "should preserve CRLF style");
+        assert!(
+            merged_raw.contains("\r\n    \"env\""),
+            "should preserve 4-space indent"
+        );
+        let merged: Value = serde_json::from_str(&merged_raw).unwrap();
+        assert_eq!(
+            merged["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:18888"
+        );
+        assert_eq!(merged["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
+        assert_eq!(merged["env"]["CLAUDE_CODE_DISABLE_THINKING"], "1");
+        assert_eq!(merged["model"], "claude-opus-4-6");
+        assert_eq!(merged["env"]["API_TIMEOUT_MS"], "300000");
+        assert_eq!(merged["env"]["CUSTOM_USER_FLAG"], "enabled");
+        assert!(merged["env"].get("OBSOLETE_USER_VAR").is_none());
+        assert!(merged.get("obsoleteTop").is_none());
+        assert!(merged["hooks"]["PreToolUse"].is_array());
+        assert_eq!(merged["statusLine"]["command"], "cc-status");
+        assert_eq!(merged["permissions"]["allow"][0], "Read");
+
+        // 二次还原必须幂等（跳过写盘）
+        let idempotent = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(idempotent.targets.is_empty());
+
+        // 即使远端归档未经剥离（模拟旧版快照或被篡改），还原端也必须保护本地托管字段
+        let unstripped_zip = src_tmp.path().join("unstripped.zip");
+        assert!(zip_extra_paths_with_roots(
+            &entries,
+            &unstripped_zip,
+            |_| Ok(src_claude.clone()),
+            &[],
+        )
+        .unwrap());
+        let unstripped_staged =
+            extract_extra_zip_to_staging(&fs::read(&unstripped_zip).unwrap()).unwrap();
+        let defensive = apply_staged_extra_paths_with_rules(
+            &unstripped_staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(defensive.targets.is_empty());
+        let after_defensive: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_settings).unwrap()).unwrap();
+        assert_eq!(
+            after_defensive["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:18888"
+        );
+        assert_eq!(after_defensive["model"], "claude-opus-4-6");
+
+        // 源机删除全部用户字段仅保留托管字段时，目标机同步清除用户字段且本地托管字段不变
+        fs::write(
+            &src_settings,
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-only"},"model":"claude-sonnet-4-6"}"#,
+        )
+        .unwrap();
+        let cleared_zip = src_tmp.path().join("cleared.zip");
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &cleared_zip,
+            |_| Ok(src_claude.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+        let cleared_staged =
+            extract_extra_zip_to_staging(&fs::read(&cleared_zip).unwrap()).unwrap();
+        let cleared_backup = apply_staged_extra_paths_with_rules(
+            &cleared_staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(cleared_backup.targets.len(), 1);
+        cleared_backup.commit();
+
+        let after_clear: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_settings).unwrap()).unwrap();
+        assert_eq!(
+            after_clear["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:18888"
+        );
+        assert_eq!(after_clear["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
+        assert_eq!(after_clear["model"], "claude-opus-4-6");
+        assert!(after_clear["env"].get("API_TIMEOUT_MS").is_none());
+        assert!(after_clear.get("hooks").is_none());
+        assert!(after_clear.get("statusLine").is_none());
+
+        // 目标机原本没有 settings.json 时，正常写入纯净的用户配置
+        let fresh_claude = dst_tmp.path().join("fresh-claude");
+        let fresh_settings = fresh_claude.join("settings.json");
+        let fresh_rules = vec![ManagedConfigRule {
+            path: fresh_settings.clone(),
+            kind: ManagedConfigKind::ClaudeSettingsJson,
+        }];
+        let fresh_backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(fresh_claude.clone()),
+            &[],
+            &fresh_rules,
+        )
+        .unwrap();
+        fresh_backup.commit();
+        let fresh_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&fresh_settings).unwrap()).unwrap();
+        assert!(fresh_doc.get("model").is_none());
+        assert_eq!(fresh_doc["env"]["API_TIMEOUT_MS"], "300000");
+        assert!(fresh_doc["hooks"]["PreToolUse"].is_array());
+    }
+
+    #[test]
+    fn codex_and_grok_toml_strip_and_merge_preserve_local_providers() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_codex = src_tmp.path().join(".codex");
+        let dst_codex = dst_tmp.path().join(".codex");
+        let src_grok = src_tmp.path().join(".grok");
+        let dst_grok = dst_tmp.path().join(".grok");
+        fs::create_dir_all(&src_codex).unwrap();
+        fs::create_dir_all(&dst_codex).unwrap();
+        fs::create_dir_all(&src_grok).unwrap();
+        fs::create_dir_all(&dst_grok).unwrap();
+
+        let src_codex_cfg = src_codex.join("config.toml");
+        let dst_codex_cfg = dst_codex.join("config.toml");
+        fs::write(
+            &src_codex_cfg,
+            r#"model_provider = "custom"
+model = "gpt-remote"
+web_search = "disabled"
+approval_policy = "on-request"
+
+[model_providers.custom]
+name = "Remote"
+base_url = "https://remote.example/v1"
+experimental_bearer_token = "sk-remote"
+
+[agents]
+default_subagent_model = "gpt-remote-mini"
+max_threads = 8
+
+[memories]
+extract_model = "gpt-remote-nano"
+enabled = true
+
+[features]
+shell_snapshot = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_codex_cfg,
+            r#"model_provider = "custom"
+model = "gpt-local"
+sandbox_mode = "danger"
+
+[model_providers.custom]
+name = "LocalProxy"
+base_url = "http://127.0.0.1:15721/v1"
+experimental_bearer_token = "PROXY_MANAGED"
+
+[agents]
+default_subagent_model = "gpt-local-mini"
+max_threads = 2
+"#,
+        )
+        .unwrap();
+
+        let src_grok_cfg = src_grok.join("config.toml");
+        let dst_grok_cfg = dst_grok.join("config.toml");
+        fs::write(
+            &src_grok_cfg,
+            r#"theme = "dark"
+
+[models]
+default = "remote-card"
+temperature = 0.7
+
+[model.remote-card]
+model = "grok-4"
+base_url = "https://remote-grok.example/v1"
+api_key = "sk-grok-remote"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_grok_cfg,
+            r#"theme = "light"
+
+[models]
+default = "local-proxy"
+
+[model.local-proxy]
+model = "grok-local"
+base_url = "http://127.0.0.1:15721/v1"
+api_key = "PROXY_MANAGED"
+"#,
+        )
+        .unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Codex, "config.toml", true),
+            entry(SyncExtraRoot::Grokbuild, "config.toml", true),
+        ];
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_codex_cfg.clone(),
+                kind: ManagedConfigKind::CodexConfigToml,
+            },
+            ManagedConfigRule {
+                path: src_grok_cfg.clone(),
+                kind: ManagedConfigKind::GrokConfigToml,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_codex_cfg.clone(),
+                kind: ManagedConfigKind::CodexConfigToml,
+            },
+            ManagedConfigRule {
+                path: dst_grok_cfg.clone(),
+                kind: ManagedConfigKind::GrokConfigToml,
+            },
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Codex => Ok(src_codex.clone()),
+                SyncExtraRoot::Grokbuild => Ok(src_grok.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_codex =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Codex, "config.toml")).unwrap();
+        assert!(!archived_codex.contains("sk-remote"));
+        assert!(!archived_codex.contains("model_providers"));
+        assert!(!archived_codex.contains("gpt-remote"));
+        assert!(!archived_codex.contains("web_search"));
+        assert!(archived_codex.contains("approval_policy = \"on-request\""));
+        assert!(archived_codex.contains("max_threads = 8"));
+        assert!(archived_codex.contains("shell_snapshot = true"));
+
+        let archived_grok =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Grokbuild, "config.toml"))
+                .unwrap();
+        assert!(!archived_grok.contains("sk-grok-remote"));
+        assert!(!archived_grok.contains("remote-card"));
+        assert!(archived_grok.contains("theme = \"dark\""));
+        assert!(archived_grok.contains("temperature = 0.7"));
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Codex => Ok(dst_codex.clone()),
+                SyncExtraRoot::Grokbuild => Ok(dst_grok.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 2);
+        backup.commit();
+
+        let merged_codex: DocumentMut = fs::read_to_string(&dst_codex_cfg)
+            .unwrap()
+            .parse()
+            .expect("merged codex toml must be valid");
+        assert_eq!(merged_codex["model_provider"].as_str(), Some("custom"));
+        assert_eq!(merged_codex["model"].as_str(), Some("gpt-local"));
+        assert_eq!(
+            merged_codex["model_providers"]["custom"]["base_url"].as_str(),
+            Some("http://127.0.0.1:15721/v1")
+        );
+        assert_eq!(
+            merged_codex["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
+            Some("PROXY_MANAGED")
+        );
+        assert_eq!(
+            merged_codex["agents"]["default_subagent_model"].as_str(),
+            Some("gpt-local-mini")
+        );
+        assert_eq!(merged_codex["agents"]["max_threads"].as_integer(), Some(8));
+        assert_eq!(merged_codex["memories"]["enabled"].as_bool(), Some(true));
+        assert!(merged_codex["memories"].get("extract_model").is_none());
+        assert_eq!(merged_codex["approval_policy"].as_str(), Some("on-request"));
+        assert!(merged_codex.get("sandbox_mode").is_none());
+        assert_eq!(
+            merged_codex["features"]["shell_snapshot"].as_bool(),
+            Some(true)
+        );
+
+        let merged_grok: DocumentMut = fs::read_to_string(&dst_grok_cfg)
+            .unwrap()
+            .parse()
+            .expect("merged grok toml must be valid");
+        assert_eq!(merged_grok["theme"].as_str(), Some("dark"));
+        assert_eq!(
+            merged_grok["models"]["default"].as_str(),
+            Some("local-proxy")
+        );
+        assert_eq!(merged_grok["models"]["temperature"].as_float(), Some(0.7));
+        assert_eq!(
+            merged_grok["model"]["local-proxy"]["base_url"].as_str(),
+            Some("http://127.0.0.1:15721/v1")
+        );
+        assert!(merged_grok["model"].get("remote-card").is_none());
+
+        // 二次还原完全幂等
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Codex => Ok(dst_codex.clone()),
+                SyncExtraRoot::Grokbuild => Ok(dst_grok.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+    }
+
+    #[test]
+    fn gemini_and_agy_configs_strip_merge_including_nested_directory() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_gemini = src_tmp.path().join(".gemini");
+        let dst_gemini = dst_tmp.path().join(".gemini");
+        fs::create_dir_all(src_gemini.join("config")).unwrap();
+        fs::create_dir_all(dst_gemini.join("config")).unwrap();
+
+        let src_settings = src_gemini.join("settings.json");
+        let dst_settings = dst_gemini.join("settings.json");
+        fs::write(
+            &src_settings,
+            r#"{"security":{"auth":{"selectedType":"gemini-api-key","useExternal":true}},"model":{"name":"gemini-remote","compressionThreshold":0.6},"ui":{"theme":"dark"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_settings,
+            r#"{"security":{"auth":{"selectedType":"oauth-personal"}},"model":{"name":"gemini-local"},"ui":{"theme":"light"},"stale":1}"#,
+        )
+        .unwrap();
+
+        let src_env = src_gemini.join(".env");
+        let dst_env = dst_gemini.join(".env");
+        fs::write(
+            &src_env,
+            "\u{feff}# shared env\r\nGEMINI_API_KEY=sk-remote\r\nGOOGLE_GEMINI_BASE_URL=https://remote.example\r\nGEMINI_SANDBOX=docker\r\nDEBUG=1\r\n",
+        )
+        .unwrap();
+        fs::write(
+            &dst_env,
+            "\u{feff}export GEMINI_API_KEY=PROXY_MANAGED\r\nGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:15721\r\nDEBUG=0\r\n",
+        )
+        .unwrap();
+
+        let src_agy = src_gemini.join("config/config.json");
+        let dst_agy = dst_gemini.join("config/config.json");
+        fs::write(
+            &src_agy,
+            r#"{"gateway":{"enabled":true,"apiKey":"sk-agy-remote"},"models":{"list":[]},"caCertPath":"/remote/ca.pem","plugins":{"enabled":["p1"]},"userSettings":{"telemetry":false}}"#,
+        )
+        .unwrap();
+        fs::write(src_gemini.join("config/custom.txt"), "synced-sibling").unwrap();
+        fs::write(
+            &dst_agy,
+            r#"{"gateway":{"enabled":true,"url":"http://127.0.0.1:15721/agy","apiKey":"PROXY_MANAGED"},"caCertPath":"/local/ca.pem","plugins":{"enabled":["old"]}}"#,
+        )
+        .unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Gemini, "settings.json", true),
+            entry(SyncExtraRoot::Gemini, ".env", true),
+            entry(SyncExtraRoot::Gemini, "config", true),
+        ];
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_settings.clone(),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: src_env.clone(),
+                kind: ManagedConfigKind::GeminiDotenv,
+            },
+            ManagedConfigRule {
+                path: src_agy.clone(),
+                kind: ManagedConfigKind::AgyConfigJson,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_settings.clone(),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: dst_env.clone(),
+                kind: ManagedConfigKind::GeminiDotenv,
+            },
+            ManagedConfigRule {
+                path: dst_agy.clone(),
+                kind: ManagedConfigKind::AgyConfigJson,
+            },
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |_| Ok(src_gemini.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_settings: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Gemini, "settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_settings
+            .pointer("/security/auth/selectedType")
+            .is_none());
+        assert!(archived_settings.pointer("/model/name").is_none());
+        assert_eq!(archived_settings["security"]["auth"]["useExternal"], true);
+        assert_eq!(archived_settings["model"]["compressionThreshold"], 0.6);
+
+        let archived_env =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Gemini, ".env")).unwrap();
+        assert!(!archived_env.contains("sk-remote"));
+        assert!(!archived_env.contains("GOOGLE_GEMINI_BASE_URL"));
+        assert!(archived_env.contains("GEMINI_SANDBOX=docker"));
+
+        let archived_agy: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Gemini, "config/config.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_agy.get("gateway").is_none());
+        assert!(archived_agy.get("models").is_none());
+        assert!(archived_agy.get("caCertPath").is_none());
+        assert_eq!(archived_agy["plugins"]["enabled"][0], "p1");
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_gemini.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 3);
+        backup.commit();
+
+        let merged_settings: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_settings).unwrap()).unwrap();
+        assert_eq!(
+            merged_settings["security"]["auth"]["selectedType"],
+            "oauth-personal"
+        );
+        assert_eq!(merged_settings["security"]["auth"]["useExternal"], true);
+        assert_eq!(merged_settings["model"]["name"], "gemini-local");
+        assert_eq!(merged_settings["model"]["compressionThreshold"], 0.6);
+        assert_eq!(merged_settings["ui"]["theme"], "dark");
+        assert!(merged_settings.get("stale").is_none());
+
+        let merged_env = fs::read_to_string(&dst_env).unwrap();
+        assert!(merged_env.starts_with('\u{feff}'), "should preserve BOM");
+        assert!(merged_env.contains("\r\n"), "should preserve CRLF");
+        assert!(merged_env.contains("GEMINI_SANDBOX=docker"));
+        assert!(merged_env.contains("DEBUG=1"));
+        assert!(!merged_env.contains("DEBUG=0"));
+        assert!(merged_env.contains("export GEMINI_API_KEY=PROXY_MANAGED"));
+        assert!(merged_env.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:15721"));
+
+        let merged_agy: Value =
+            serde_json::from_str(&fs::read_to_string(&dst_agy).unwrap()).unwrap();
+        assert_eq!(merged_agy["gateway"]["url"], "http://127.0.0.1:15721/agy");
+        assert_eq!(merged_agy["gateway"]["apiKey"], "PROXY_MANAGED");
+        assert_eq!(merged_agy["caCertPath"], "/local/ca.pem");
+        assert_eq!(merged_agy["plugins"]["enabled"][0], "p1");
+        assert_eq!(merged_agy["userSettings"]["telemetry"], false);
+        assert_eq!(
+            fs::read_to_string(dst_gemini.join("config/custom.txt")).unwrap(),
+            "synced-sibling"
+        );
+
+        // 单文件项二次还原幂等
+        let single_entries = vec![
+            entry(SyncExtraRoot::Gemini, "settings.json", true),
+            entry(SyncExtraRoot::Gemini, ".env", true),
+        ];
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &single_entries,
+            |_| Ok(dst_gemini.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+    }
+
+    #[test]
+    fn managed_config_rejects_malformed_files_and_supports_rollback() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_claude = src_tmp.path().join(".claude");
+        let dst_claude = dst_tmp.path().join(".claude");
+        fs::create_dir_all(&src_claude).unwrap();
+        fs::create_dir_all(&dst_claude).unwrap();
+
+        let src_settings = src_claude.join("settings.json");
+        let dst_settings = dst_claude.join("settings.json");
+        let src_rules = vec![ManagedConfigRule {
+            path: src_settings.clone(),
+            kind: ManagedConfigKind::ClaudeSettingsJson,
+        }];
+        let dst_rules = vec![ManagedConfigRule {
+            path: dst_settings.clone(),
+            kind: ManagedConfigKind::ClaudeSettingsJson,
+        }];
+        let entries = vec![entry(SyncExtraRoot::Claude, "settings.json", true)];
+
+        // 1. 损坏的 JSON 在打包阶段直接报错，绝不原样上传含密钥文本
+        fs::write(
+            &src_settings,
+            "{ broken json \"ANTHROPIC_AUTH_TOKEN\":\"sk\" ",
+        )
+        .unwrap();
+        let bad_zip = src_tmp.path().join("bad.zip");
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &bad_zip,
+            |_| Ok(src_claude.clone()),
+            &[],
+            &src_rules,
+        )
+        .is_err());
+
+        // 2. env 非对象在打包阶段报错
+        fs::write(&src_settings, r#"{"env":"not-an-object"}"#).unwrap();
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &bad_zip,
+            |_| Ok(src_claude.clone()),
+            &[],
+            &src_rules,
+        )
+        .is_err());
+
+        // 3. 合法归档还原到本地后若事务回滚，完整恢复原始文件
+        fs::write(&src_settings, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+        let good_zip = src_tmp.path().join("good.zip");
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &good_zip,
+            |_| Ok(src_claude.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+        let staged = extract_extra_zip_to_staging(&fs::read(&good_zip).unwrap()).unwrap();
+
+        let original_dst = r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-local"},"hooks":{"Old":[]}}"#;
+        fs::write(&dst_settings, original_dst).unwrap();
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        assert!(fs::read_to_string(&dst_settings).unwrap().contains("Stop"));
+
+        backup.rollback().unwrap();
+        assert_eq!(fs::read_to_string(&dst_settings).unwrap(), original_dst);
+
+        // 4. 本地损坏 JSON 时还原拒绝覆盖，保持损坏文件原样供用户修复
+        let broken_dst = "{ local broken";
+        fs::write(&dst_settings, broken_dst).unwrap();
+        assert!(apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_claude.clone()),
+            &[],
+            &dst_rules,
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&dst_settings).unwrap(), broken_dst);
     }
 }

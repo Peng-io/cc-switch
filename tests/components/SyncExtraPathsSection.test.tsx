@@ -259,6 +259,8 @@ describe("SyncExtraPathsSection", () => {
         "hintPromptsTooltip",
         "hintMcp",
         "hintMcpTooltip",
+        "hintUserFieldsOnly",
+        "hintUserFieldsOnlyTooltip",
         "hintBuiltinConfig",
         "hintBuiltinConfigTooltip",
       ]) {
@@ -863,6 +865,14 @@ describe("SyncExtraPathsSection", () => {
               kind: "file",
               sizeBytes: 1024,
               selectable: true,
+              managedHint: "user_fields_only",
+            },
+            {
+              name: "auth.json",
+              relativePath: "auth.json",
+              kind: "file",
+              sizeBytes: 256,
+              selectable: true,
               managedHint: "builtin_config",
             },
           ],
@@ -893,6 +903,13 @@ describe("SyncExtraPathsSection", () => {
     expect(promptHint).toHaveAttribute(
       "title",
       "settings.syncExtraPaths.picker.hintPromptsTooltip",
+    );
+    const userFieldsHint = screen.getByText(
+      "settings.syncExtraPaths.picker.hintUserFieldsOnly",
+    );
+    expect(userFieldsHint).toHaveAttribute(
+      "title",
+      "settings.syncExtraPaths.picker.hintUserFieldsOnlyTooltip",
     );
     expect(
       screen.getByText("settings.syncExtraPaths.picker.hintBuiltinConfig"),

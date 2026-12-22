@@ -257,20 +257,31 @@ export function SyncExtraPathPickerDialog({
         ? {
             label: t("settings.syncExtraPaths.picker.hintPrompts"),
             tooltip: t("settings.syncExtraPaths.picker.hintPromptsTooltip"),
+            tone: "amber" as const,
           }
         : entry.managedHint === "mcp"
           ? {
               label: t("settings.syncExtraPaths.picker.hintMcp"),
               tooltip: t("settings.syncExtraPaths.picker.hintMcpTooltip"),
+              tone: "amber" as const,
             }
-          : entry.managedHint === "builtin_config"
+          : entry.managedHint === "user_fields_only"
             ? {
-                label: t("settings.syncExtraPaths.picker.hintBuiltinConfig"),
+                label: t("settings.syncExtraPaths.picker.hintUserFieldsOnly"),
                 tooltip: t(
-                  "settings.syncExtraPaths.picker.hintBuiltinConfigTooltip",
+                  "settings.syncExtraPaths.picker.hintUserFieldsOnlyTooltip",
                 ),
+                tone: "sky" as const,
               }
-            : null;
+            : entry.managedHint === "builtin_config"
+              ? {
+                  label: t("settings.syncExtraPaths.picker.hintBuiltinConfig"),
+                  tooltip: t(
+                    "settings.syncExtraPaths.picker.hintBuiltinConfigTooltip",
+                  ),
+                  tone: "amber" as const,
+                }
+              : null;
 
     if (!entry.selectable) {
       const badgeKey =
@@ -575,7 +586,12 @@ export function SyncExtraPathPickerDialog({
                           <span className="flex shrink-0 items-center gap-1.5">
                             {state.managedHint && (
                               <span
-                                className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
+                                className={cn(
+                                  "rounded border px-1.5 py-0.5 text-[10px]",
+                                  state.managedHint.tone === "sky"
+                                    ? "border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                                    : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                                )}
                                 title={state.managedHint.tooltip}
                               >
                                 {state.managedHint.label}

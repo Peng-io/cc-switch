@@ -1084,6 +1084,8 @@
         "hintPromptsTooltip": "Synced by CC Switch Prompts. If a prompt is enabled for this app, snapshot restores will overwrite this file.",
         "hintMcp": "Synced by MCP",
         "hintMcpTooltip": "Synced by CC Switch MCP. Snapshot restores will project enabled MCP servers back into this file.",
+        "hintUserFieldsOnly": "Только поля пользователя",
+        "hintUserFieldsOnlyTooltip": "При загрузке автоматически удаляет управляемые поля провайдеров, моделей и прокси, а при скачивании объединяет только пользовательские настройки (например, hooks и переменные окружения), не затрагивая локальные настройки провайдера и прокси.",
         "hintBuiltinConfig": "Includes built-in sync",
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       }
