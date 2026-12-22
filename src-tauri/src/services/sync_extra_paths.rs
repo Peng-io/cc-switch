@@ -494,11 +494,11 @@ impl ManagedFileHints {
     }
 }
 
-/// 受 4.0 精准写入引擎管理的客户端主配置文件类型。
+/// 受 CC Switch 原生配置/MCP 同步管理的客户端配置文件类型。
 ///
-/// 上传打包时自动剥离 CC Switch 托管的供应商/代理关键字段与独有字段，仅同步用户级配置
+/// 上传打包时自动剥离 CC Switch 托管的供应商、代理与 MCP 字段，仅同步用户级配置
 /// （如 `hooks`、普通环境变量、`permissions`、`statusLine` 等）；还原下载时以分域合并方式
-/// 写回，确保本机供应商凭据与代理接管契约不被覆盖。
+/// 写回，确保本机供应商凭据、代理接管契约与原生 MCP 配置不被覆盖。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManagedConfigKind {
     ClaudeSettingsJson,
@@ -507,6 +507,13 @@ enum ManagedConfigKind {
     GeminiDotenv,
     GrokConfigToml,
     AgyConfigJson,
+    QoderSettingsJson,
+    OpenCodeConfigJson,
+    ZCodeCliConfigJson,
+    McpServersJson,
+    KimiConfigToml,
+    HermesConfigYaml,
+    MCodeConfigYaml,
 }
 
 #[derive(Debug, Clone)]
@@ -516,7 +523,7 @@ struct ManagedConfigRule {
 }
 
 fn collect_managed_config_rules() -> Vec<ManagedConfigRule> {
-    vec![
+    let mut rules = vec![
         ManagedConfigRule {
             path: crate::config::get_claude_settings_path(),
             kind: ManagedConfigKind::ClaudeSettingsJson,
@@ -541,7 +548,84 @@ fn collect_managed_config_rules() -> Vec<ManagedConfigRule> {
             path: crate::agy_config::gateway_config_path(),
             kind: ManagedConfigKind::AgyConfigJson,
         },
-    ]
+        ManagedConfigRule {
+            path: crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global)
+                .join("settings.json"),
+            kind: ManagedConfigKind::QoderSettingsJson,
+        },
+        ManagedConfigRule {
+            path: crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn)
+                .join("settings.json"),
+            kind: ManagedConfigKind::QoderSettingsJson,
+        },
+        ManagedConfigRule {
+            path: crate::opencode_config::get_opencode_dir().join("opencode.json"),
+            kind: ManagedConfigKind::OpenCodeConfigJson,
+        },
+        ManagedConfigRule {
+            path: crate::zcode_config::get_zcode_cli_config_path(),
+            kind: ManagedConfigKind::ZCodeCliConfigJson,
+        },
+        ManagedConfigRule {
+            path: crate::agy_config::customizations_dir().join("mcp_config.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::codebuddy_config::data_dir().join(".mcp.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::codebuddy_config::data_dir().join("mcp.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::copilot_config::mcp_config_path(),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::kimi_config::data_dir().join("mcp.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::mcode_config::data_dir().join("mcp.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::config::get_claude_mcp_path(),
+            kind: ManagedConfigKind::McpServersJson,
+        },
+        ManagedConfigRule {
+            path: crate::kimi_config::config_path(),
+            kind: ManagedConfigKind::KimiConfigToml,
+        },
+        ManagedConfigRule {
+            path: crate::hermes_config::get_hermes_config_path(),
+            kind: ManagedConfigKind::HermesConfigYaml,
+        },
+        ManagedConfigRule {
+            path: crate::mcode_config::config_path(),
+            kind: ManagedConfigKind::MCodeConfigYaml,
+        },
+    ];
+    for edition in crate::workbuddy_config::WorkBuddyEdition::ALL {
+        rules.push(ManagedConfigRule {
+            path: crate::workbuddy_config::data_dir_for(edition).join("mcp.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        });
+    }
+    if let Ok(path) = crate::omp_config::get_omp_mcp_path() {
+        rules.push(ManagedConfigRule {
+            path,
+            kind: ManagedConfigKind::McpServersJson,
+        });
+    }
+    if let Ok(dir) = crate::pi_config::get_pi_agent_dir() {
+        rules.push(ManagedConfigRule {
+            path: dir.join("mcp.json"),
+            kind: ManagedConfigKind::McpServersJson,
+        });
+    }
+    rules
 }
 
 fn normalize_managed_config_rules(rules: &[ManagedConfigRule]) -> Vec<ManagedConfigRule> {
@@ -650,17 +734,11 @@ fn collect_managed_file_hints() -> ManagedFileHints {
     let mut builtin_config = vec![
         crate::codex_config::get_codex_auth_path(),
         crate::openclaw_config::get_openclaw_config_path(),
-        crate::hermes_config::get_hermes_config_path(),
+        crate::opencode_config::get_opencode_dir().join("opencode.jsonc"),
         crate::copilot_config::settings_path(),
         crate::copilot_config::providers_path(),
-        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Global)
-            .join("settings.json"),
-        crate::qoder_config::data_dir(crate::qoder_config::QoderEdition::Cn).join("settings.json"),
         crate::zcode_config::get_zcode_provider_config_path(),
     ];
-    if let Ok(path) = crate::opencode_config::get_opencode_config_path() {
-        builtin_config.push(path);
-    }
     for edition in crate::workbuddy_config::WorkBuddyEdition::ALL {
         builtin_config.push(crate::workbuddy_config::data_dir_for(edition).join("models.json"));
     }
@@ -2949,6 +3027,10 @@ fn is_json_managed_config_kind(kind: ManagedConfigKind) -> bool {
         ManagedConfigKind::ClaudeSettingsJson
             | ManagedConfigKind::GeminiSettingsJson
             | ManagedConfigKind::AgyConfigJson
+            | ManagedConfigKind::QoderSettingsJson
+            | ManagedConfigKind::OpenCodeConfigJson
+            | ManagedConfigKind::ZCodeCliConfigJson
+            | ManagedConfigKind::McpServersJson
     )
 }
 
@@ -2959,14 +3041,19 @@ fn strip_file_bytes(
     raw: &[u8],
 ) -> Result<Vec<u8>, AppError> {
     match managed_kind {
+        Some(kind) if is_json_managed_config_kind(kind) => {
+            strip_json_config_bytes(Some(kind), json_filter, path, raw)
+        }
         Some(
-            kind @ (ManagedConfigKind::ClaudeSettingsJson
-            | ManagedConfigKind::GeminiSettingsJson
-            | ManagedConfigKind::AgyConfigJson),
-        ) => strip_json_config_bytes(Some(kind), json_filter, path, raw),
-        Some(ManagedConfigKind::CodexConfigToml) => strip_codex_config_toml(path, raw),
+            kind @ (ManagedConfigKind::CodexConfigToml
+            | ManagedConfigKind::GrokConfigToml
+            | ManagedConfigKind::KimiConfigToml),
+        ) => strip_toml_config_bytes(kind, path, raw),
         Some(ManagedConfigKind::GeminiDotenv) => strip_gemini_dotenv(path, raw),
-        Some(ManagedConfigKind::GrokConfigToml) => strip_grok_config_toml(path, raw),
+        Some(kind @ (ManagedConfigKind::HermesConfigYaml | ManagedConfigKind::MCodeConfigYaml)) => {
+            strip_yaml_config_bytes(kind, path, raw)
+        }
+        Some(_) => unreachable!("all ManagedConfigKind variants are handled"),
         None => strip_json_config_bytes(None, json_filter, path, raw),
     }
 }
@@ -2988,20 +3075,21 @@ fn merge_file_bytes(
     remote_bytes: &[u8],
 ) -> Result<Vec<u8>, AppError> {
     match managed_kind {
-        Some(
-            kind @ (ManagedConfigKind::ClaudeSettingsJson
-            | ManagedConfigKind::GeminiSettingsJson
-            | ManagedConfigKind::AgyConfigJson),
-        ) => merge_json_config_bytes(Some(kind), json_filter, path, local_bytes, remote_bytes),
-        Some(ManagedConfigKind::CodexConfigToml) => {
-            merge_codex_config_toml(path, local_bytes, remote_bytes)
+        Some(kind) if is_json_managed_config_kind(kind) => {
+            merge_json_config_bytes(Some(kind), json_filter, path, local_bytes, remote_bytes)
         }
+        Some(
+            kind @ (ManagedConfigKind::CodexConfigToml
+            | ManagedConfigKind::GrokConfigToml
+            | ManagedConfigKind::KimiConfigToml),
+        ) => merge_toml_config_bytes(kind, path, local_bytes, remote_bytes),
         Some(ManagedConfigKind::GeminiDotenv) => {
             merge_gemini_dotenv(path, local_bytes, remote_bytes)
         }
-        Some(ManagedConfigKind::GrokConfigToml) => {
-            merge_grok_config_toml(path, local_bytes, remote_bytes)
+        Some(kind @ (ManagedConfigKind::HermesConfigYaml | ManagedConfigKind::MCodeConfigYaml)) => {
+            merge_yaml_config_bytes(kind, path, local_bytes, remote_bytes)
         }
+        Some(_) => unreachable!("all ManagedConfigKind variants are handled"),
         None => merge_json_config_bytes(None, json_filter, path, local_bytes, remote_bytes),
     }
 }
@@ -3048,6 +3136,22 @@ fn is_claude_env_root(kind: Option<ManagedConfigKind>, path: &[String]) -> bool 
     kind == Some(ManagedConfigKind::ClaudeSettingsJson) && path.len() == 1 && path[0] == "env"
 }
 
+fn json_path_starts_with(path: &[String], prefix: &[&str]) -> bool {
+    path.len() >= prefix.len()
+        && prefix
+            .iter()
+            .enumerate()
+            .all(|(index, segment)| path[index] == *segment)
+}
+
+fn json_path_is_strict_prefix_of(path: &[String], target: &[&str]) -> bool {
+    path.len() < target.len()
+        && path
+            .iter()
+            .enumerate()
+            .all(|(index, segment)| target[index] == segment.as_str())
+}
+
 fn is_managed_json_path(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
     let Some((first, rest)) = path.split_first() else {
         return false;
@@ -3061,15 +3165,23 @@ fn is_managed_json_path(kind: Option<ManagedConfigKind>, path: &[String]) -> boo
             }
         }
         Some(ManagedConfigKind::GeminiSettingsJson) => {
-            floor::GEMINI_FLOOR_SETTINGS.iter().any(|managed| {
-                path.len() >= managed.len()
-                    && managed
-                        .iter()
-                        .enumerate()
-                        .all(|(index, segment)| path[index] == *segment)
-            })
+            first == "mcpServers"
+                || floor::GEMINI_FLOOR_SETTINGS
+                    .iter()
+                    .any(|managed| json_path_starts_with(path, managed))
         }
         Some(ManagedConfigKind::AgyConfigJson) => is_agy_managed_top(first),
+        Some(ManagedConfigKind::QoderSettingsJson) => {
+            matches!(first.as_str(), "mcpServers" | "providers")
+                || json_path_starts_with(path, &["model", "name"])
+        }
+        Some(ManagedConfigKind::OpenCodeConfigJson) => {
+            matches!(first.as_str(), "mcp" | "provider" | "model")
+        }
+        Some(ManagedConfigKind::ZCodeCliConfigJson) => {
+            json_path_starts_with(path, &["mcp", "servers"])
+        }
+        Some(ManagedConfigKind::McpServersJson) => first == "mcpServers",
         _ => false,
     }
 }
@@ -3077,14 +3189,14 @@ fn is_managed_json_path(kind: Option<ManagedConfigKind>, path: &[String]) -> boo
 fn has_managed_json_descendant(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
     match kind {
         Some(ManagedConfigKind::ClaudeSettingsJson) => path.len() == 1 && path[0] == "env",
-        Some(ManagedConfigKind::GeminiSettingsJson) => {
-            floor::GEMINI_FLOOR_SETTINGS.iter().any(|managed| {
-                path.len() < managed.len()
-                    && path
-                        .iter()
-                        .enumerate()
-                        .all(|(index, segment)| managed[index] == segment.as_str())
-            })
+        Some(ManagedConfigKind::GeminiSettingsJson) => floor::GEMINI_FLOOR_SETTINGS
+            .iter()
+            .any(|managed| json_path_is_strict_prefix_of(path, managed)),
+        Some(ManagedConfigKind::QoderSettingsJson) => {
+            json_path_is_strict_prefix_of(path, &["model", "name"])
+        }
+        Some(ManagedConfigKind::ZCodeCliConfigJson) => {
+            json_path_is_strict_prefix_of(path, &["mcp", "servers"])
         }
         _ => false,
     }
@@ -3738,34 +3850,57 @@ fn set_toml_nested_path(
     Ok(())
 }
 
-fn is_codex_managed_top(key: &str) -> bool {
-    floor::CODEX_FLOOR_TOP.contains(&key)
-        || floor::CODEX_EXCLUSIVE_TOP.contains(&key)
-        || key == "model_providers"
+fn is_toml_managed_top(kind: ManagedConfigKind, key: &str) -> bool {
+    match kind {
+        ManagedConfigKind::CodexConfigToml => {
+            floor::CODEX_FLOOR_TOP.contains(&key)
+                || floor::CODEX_EXCLUSIVE_TOP.contains(&key)
+                || matches!(key, "model_providers" | "mcp_servers")
+        }
+        ManagedConfigKind::GrokConfigToml => matches!(key, "model" | "mcp_servers"),
+        ManagedConfigKind::KimiConfigToml => {
+            matches!(key, "providers" | "models" | "default_model")
+        }
+        _ => false,
+    }
 }
 
-fn strip_codex_doc(doc: &mut DocumentMut) {
+fn toml_managed_nested(kind: ManagedConfigKind) -> &'static [&'static [&'static str]] {
+    const GROK_NESTED: &[&[&str]] = &[&["models", "default"]];
+    match kind {
+        ManagedConfigKind::CodexConfigToml => floor::CODEX_FLOOR_NESTED,
+        ManagedConfigKind::GrokConfigToml => GROK_NESTED,
+        _ => &[],
+    }
+}
+
+fn strip_toml_doc(kind: ManagedConfigKind, doc: &mut DocumentMut) {
     let top_keys: Vec<String> = doc
         .as_table()
         .iter()
         .map(|(key, _)| key.to_string())
-        .filter(|key| is_codex_managed_top(key))
+        .filter(|key| is_toml_managed_top(kind, key))
         .collect();
     for key in top_keys {
         doc.as_table_mut().remove(&key);
     }
-    for segments in floor::CODEX_FLOOR_NESTED {
+    for segments in toml_managed_nested(kind) {
         remove_toml_nested_path_in_table(doc.as_table_mut(), segments);
     }
 }
 
-fn strip_codex_config_toml(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
+fn strip_toml_config_bytes(
+    kind: ManagedConfigKind,
+    path: &Path,
+    raw: &[u8],
+) -> Result<Vec<u8>, AppError> {
     let mut doc = patch_toml::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
-    strip_codex_doc(&mut doc);
+    strip_toml_doc(kind, &mut doc);
     Ok(normalize_toml_line_endings(doc.to_string(), false))
 }
 
-fn merge_codex_config_toml(
+fn merge_toml_config_bytes(
+    kind: ManagedConfigKind,
     path: &Path,
     local_bytes: Option<&[u8]>,
     remote_bytes: &[u8],
@@ -3780,7 +3915,7 @@ fn merge_codex_config_toml(
 
     let mut preserved_top: Vec<(String, Item)> = Vec::new();
     for (key, item) in local_doc.as_table().iter() {
-        if is_codex_managed_top(key) {
+        if is_toml_managed_top(kind, key) {
             let copied = copy_toml_item_without_positions(item);
             if !copied.is_none() {
                 preserved_top.push((key.to_string(), copied));
@@ -3788,70 +3923,316 @@ fn merge_codex_config_toml(
         }
     }
     let mut preserved_nested: Vec<(&[&str], Item)> = Vec::new();
-    for segments in floor::CODEX_FLOOR_NESTED {
+    for segments in toml_managed_nested(kind) {
         if let Some(item) = extract_toml_nested_path(local_doc.as_table(), segments) {
             preserved_nested.push((segments, item));
         }
     }
 
-    strip_codex_doc(&mut merged);
+    strip_toml_doc(kind, &mut merged);
 
-    for (key, item) in preserved_top {
-        merged.as_table_mut().insert(&key, item);
-    }
     for (segments, item) in preserved_nested {
         set_toml_nested_path(path, merged.as_table_mut(), segments, item)?;
+    }
+    for (key, item) in preserved_top {
+        merged.as_table_mut().insert(&key, item);
     }
 
     Ok(normalize_toml_line_endings(merged.to_string(), local_crlf))
 }
 
-fn strip_grok_doc(doc: &mut DocumentMut) {
-    doc.as_table_mut().remove("model");
-    remove_toml_nested_path_in_table(doc.as_table_mut(), &["models", "default"]);
+fn yaml_managed_top_keys(kind: ManagedConfigKind) -> &'static [&'static str] {
+    match kind {
+        ManagedConfigKind::HermesConfigYaml => &["mcp_servers", "custom_providers", "model"],
+        ManagedConfigKind::MCodeConfigYaml => &["custom_provider"],
+        _ => &[],
+    }
 }
 
-fn strip_grok_config_toml(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
-    let mut doc = patch_toml::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
-    strip_grok_doc(&mut doc);
-    Ok(normalize_toml_line_endings(doc.to_string(), false))
+fn parse_yaml_top_mapping(path: &Path, text: &str) -> Result<serde_yaml::Mapping, AppError> {
+    if text.trim().is_empty() {
+        return Ok(serde_yaml::Mapping::new());
+    }
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(text).map_err(|e| managed_config_error(path, e))?;
+    match value {
+        serde_yaml::Value::Null => Ok(serde_yaml::Mapping::new()),
+        serde_yaml::Value::Mapping(map) => Ok(map),
+        _ => Err(managed_config_shape_error(
+            path,
+            "顶层必须是 YAML 映射",
+            "top-level value must be a YAML mapping",
+        )),
+    }
 }
 
-fn merge_grok_config_toml(
+fn parse_yaml_top_level_key(line: &str) -> Option<&str> {
+    let first = *line.as_bytes().first()?;
+    if matches!(
+        first,
+        b' ' | b'\t' | b'#' | b'-' | b'?' | b':' | b'{' | b'[' | b'}' | b']' | b'!' | b'&' | b'*'
+    ) {
+        return None;
+    }
+    if line == "---" || line == "..." {
+        return None;
+    }
+    let colon_pos = line.find(':')?;
+    let after = &line[colon_pos + 1..];
+    if !after.is_empty() && !after.starts_with([' ', '\t']) {
+        return None;
+    }
+    let key = &line[..colon_pos];
+    if key.is_empty()
+        || key != key.trim()
+        || key.starts_with(['"', '\''])
+        || key.contains(['{', '}', '[', ']', ','])
+    {
+        return None;
+    }
+    Some(key)
+}
+
+#[derive(Debug)]
+struct YamlTopSection<'a> {
+    key: &'a str,
+    start: usize,
+    end: usize,
+}
+
+fn scan_yaml_top_sections(text: &str) -> (Vec<YamlTopSection<'_>>, Option<usize>) {
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let end = offset + chunk.len();
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        lines.push((offset, end, line));
+        offset = end;
+    }
+
+    let mut boundaries: Vec<(usize, Option<&str>)> = Vec::new();
+    let mut doc_end_byte: Option<usize> = None;
+    for (idx, (line_start, _, line)) in lines.iter().enumerate() {
+        if *line == "..." {
+            boundaries.push((idx, None));
+            if doc_end_byte.is_none() {
+                doc_end_byte = Some(*line_start);
+            }
+        } else if let Some(key) = parse_yaml_top_level_key(line) {
+            boundaries.push((idx, Some(key)));
+        }
+    }
+
+    let mut sections = Vec::new();
+    for (pos, &(start_idx, key_opt)) in boundaries.iter().enumerate() {
+        let Some(key) = key_opt else {
+            continue;
+        };
+        let raw_end_idx = boundaries
+            .get(pos + 1)
+            .map(|&(next_idx, _)| next_idx)
+            .unwrap_or(lines.len());
+        let mut end_idx = raw_end_idx;
+        if raw_end_idx < lines.len() {
+            // 将紧贴在下一个顶层键/文档结束标记前的空行与列 0 注释留给后续区段。
+            while end_idx > start_idx + 1 {
+                let (_, _, prev_line) = lines[end_idx - 1];
+                if prev_line.trim().is_empty() || prev_line.starts_with('#') {
+                    end_idx -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let start = lines[start_idx].0;
+        let end = lines[end_idx - 1].1;
+        sections.push(YamlTopSection { key, start, end });
+    }
+
+    (sections, doc_end_byte)
+}
+
+fn ensure_yaml_managed_keys_locatable(
+    path: &Path,
+    mapping: &serde_yaml::Mapping,
+    sections: &[YamlTopSection<'_>],
+    managed_keys: &[&str],
+) -> Result<(), AppError> {
+    for key in managed_keys {
+        if mapping.contains_key(serde_yaml::Value::from(*key))
+            && !sections.iter().any(|section| section.key == *key)
+        {
+            return Err(managed_config_shape_error(
+                path,
+                &format!("托管字段 {key} 未使用标准块级顶层 YAML 语法，拒绝修改"),
+                &format!(
+                    "managed field {key} does not use standard block-style top-level YAML syntax"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn strip_yaml_sections_from_text(
+    text: &str,
+    sections: &[YamlTopSection<'_>],
+    managed_keys: &[&str],
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for section in sections {
+        if managed_keys.contains(&section.key) {
+            if section.start > cursor {
+                out.push_str(&text[cursor..section.start]);
+            }
+            cursor = section.end;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+fn strip_yaml_config_bytes(
+    kind: ManagedConfigKind,
+    path: &Path,
+    raw: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let raw_text = std::str::from_utf8(raw).map_err(|e| managed_config_error(path, e))?;
+    let normalized = raw_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_text)
+        .replace("\r\n", "\n");
+    let managed_keys = yaml_managed_top_keys(kind);
+    let mapping = parse_yaml_top_mapping(path, &normalized)?;
+    let (sections, _) = scan_yaml_top_sections(&normalized);
+    ensure_yaml_managed_keys_locatable(path, &mapping, &sections, managed_keys)?;
+
+    let stripped = strip_yaml_sections_from_text(&normalized, &sections, managed_keys);
+    let reparsed = parse_yaml_top_mapping(path, &stripped)?;
+    for key in managed_keys {
+        if reparsed.contains_key(serde_yaml::Value::from(*key)) {
+            return Err(managed_config_shape_error(
+                path,
+                &format!("剥离后仍残留托管字段 {key}，拒绝上传"),
+                &format!("managed field {key} remained after stripping"),
+            ));
+        }
+    }
+
+    if stripped.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        Ok(stripped.into_bytes())
+    }
+}
+
+fn merge_yaml_config_bytes(
+    kind: ManagedConfigKind,
     path: &Path,
     local_bytes: Option<&[u8]>,
     remote_bytes: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    let local_crlf = local_bytes
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .is_some_and(|text| text.contains("\r\n"));
-    let local_doc =
-        patch_toml::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
-    let mut merged =
-        patch_toml::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
+    let managed_keys = yaml_managed_top_keys(kind);
 
-    let preserved_model = local_doc
-        .as_table()
-        .get("model")
-        .map(copy_toml_item_without_positions)
-        .filter(|item| !item.is_none());
-    let preserved_default = extract_toml_nested_path(local_doc.as_table(), &["models", "default"]);
+    let raw_local = match local_bytes {
+        Some(bytes) => std::str::from_utf8(bytes).map_err(|e| managed_config_error(path, e))?,
+        None => "",
+    };
+    let (local_bom, local_no_bom) = match raw_local.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw_local),
+    };
+    let local_crlf = local_no_bom.contains("\r\n");
+    let local_trailing_newline =
+        local_bytes.is_none() || local_no_bom.is_empty() || local_no_bom.ends_with('\n');
+    let local_norm = local_no_bom.replace("\r\n", "\n");
 
-    strip_grok_doc(&mut merged);
+    let local_mapping = parse_yaml_top_mapping(path, &local_norm)?;
+    let (local_sections, _) = scan_yaml_top_sections(&local_norm);
+    ensure_yaml_managed_keys_locatable(path, &local_mapping, &local_sections, managed_keys)?;
 
-    if let Some(default_item) = preserved_default {
-        set_toml_nested_path(
-            path,
-            merged.as_table_mut(),
-            &["models", "default"],
-            default_item,
-        )?;
+    let preserved_blocks: Vec<&str> = local_sections
+        .iter()
+        .filter(|section| managed_keys.contains(&section.key))
+        .map(|section| &local_norm[section.start..section.end])
+        .collect();
+
+    let raw_remote =
+        std::str::from_utf8(remote_bytes).map_err(|e| managed_config_error(path, e))?;
+    let remote_norm = raw_remote
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_remote)
+        .replace("\r\n", "\n");
+    let remote_mapping = parse_yaml_top_mapping(path, &remote_norm)?;
+    let (remote_sections, _) = scan_yaml_top_sections(&remote_norm);
+    ensure_yaml_managed_keys_locatable(path, &remote_mapping, &remote_sections, managed_keys)?;
+
+    let stripped_remote =
+        strip_yaml_sections_from_text(&remote_norm, &remote_sections, managed_keys);
+    let reparsed_remote = parse_yaml_top_mapping(path, &stripped_remote)?;
+    for key in managed_keys {
+        if reparsed_remote.contains_key(serde_yaml::Value::from(*key)) {
+            return Err(managed_config_shape_error(
+                path,
+                &format!("远端 YAML 剥离后仍残留托管字段 {key}，拒绝合并"),
+                &format!("remote YAML still contained managed field {key} after stripping"),
+            ));
+        }
     }
-    if let Some(model_item) = preserved_model {
-        merged.as_table_mut().insert("model", model_item);
+
+    let (_, stripped_doc_end) = scan_yaml_top_sections(&stripped_remote);
+    let (head, tail) = match stripped_doc_end {
+        Some(pos) => (&stripped_remote[..pos], &stripped_remote[pos..]),
+        None => (stripped_remote.as_str(), ""),
+    };
+
+    let mut merged = String::with_capacity(stripped_remote.len() + local_norm.len());
+    if !head.trim().is_empty() {
+        merged.push_str(head);
+    }
+    for block in &preserved_blocks {
+        if !merged.is_empty() && !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        merged.push_str(block);
+    }
+    if !tail.is_empty() {
+        if !merged.is_empty() && !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        merged.push_str(tail);
     }
 
-    Ok(normalize_toml_line_endings(merged.to_string(), local_crlf))
+    parse_yaml_top_mapping(path, &merged)?;
+
+    if merged.is_empty() {
+        return Ok(if local_bom {
+            "\u{feff}".as_bytes().to_vec()
+        } else {
+            Vec::new()
+        });
+    }
+    if local_trailing_newline && !merged.ends_with('\n') {
+        merged.push('\n');
+    } else if !local_trailing_newline && merged.ends_with('\n') {
+        merged.pop();
+    }
+
+    let final_text = if local_crlf {
+        merged.replace('\n', "\r\n")
+    } else {
+        merged
+    };
+    let mut out = if local_bom {
+        "\u{feff}".as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    out.extend_from_slice(final_text.as_bytes());
+    Ok(out)
 }
 
 // ─── 路径与文件辅助函数 ───────────────────────────────────────
@@ -5451,6 +5832,67 @@ mod tests {
             hints.classify(&agy_config),
             Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
         );
+        for edition in crate::qoder_config::QoderEdition::ALL {
+            let qoder_settings = canonical_or_normalized_path(
+                &crate::qoder_config::data_dir(edition).join("settings.json"),
+            );
+            assert_eq!(
+                hints.classify(&qoder_settings),
+                Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+            );
+        }
+        let opencode_json = canonical_or_normalized_path(
+            &crate::opencode_config::get_opencode_dir().join("opencode.json"),
+        );
+        assert_eq!(
+            hints.classify(&opencode_json),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let opencode_jsonc = canonical_or_normalized_path(
+            &crate::opencode_config::get_opencode_dir().join("opencode.jsonc"),
+        );
+        assert_eq!(
+            hints.classify(&opencode_jsonc),
+            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+        );
+        let kimi_toml = canonical_or_normalized_path(&crate::kimi_config::config_path());
+        assert_eq!(
+            hints.classify(&kimi_toml),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let hermes_yaml =
+            canonical_or_normalized_path(&crate::hermes_config::get_hermes_config_path());
+        assert_eq!(
+            hints.classify(&hermes_yaml),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let mcode_yaml = canonical_or_normalized_path(&crate::mcode_config::config_path());
+        assert_eq!(
+            hints.classify(&mcode_yaml),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        let zcode_cli =
+            canonical_or_normalized_path(&crate::zcode_config::get_zcode_cli_config_path());
+        assert_eq!(
+            hints.classify(&zcode_cli),
+            Some(SyncExtraBrowseManagedHint::Mcp)
+        );
+        let normalized_rules = normalize_managed_config_rules(&collect_managed_config_rules());
+        assert_eq!(
+            find_managed_config_kind(&zcode_cli, &normalized_rules),
+            Some(ManagedConfigKind::ZCodeCliConfigJson)
+        );
+        let agy_mcp = canonical_or_normalized_path(
+            &crate::agy_config::customizations_dir().join("mcp_config.json"),
+        );
+        assert_eq!(
+            hints.classify(&agy_mcp),
+            Some(SyncExtraBrowseManagedHint::Mcp)
+        );
+        assert_eq!(
+            find_managed_config_kind(&agy_mcp, &normalized_rules),
+            Some(ManagedConfigKind::McpServersJson)
+        );
         if let Ok(pi_dir) = SyncExtraRoot::Pi.resolve_dir() {
             let pi_prompt = canonical_or_normalized_path(&pi_dir.join("AGENTS.md"));
             assert_eq!(hints.classify(&pi_prompt), None);
@@ -6875,10 +7317,10 @@ api_key = "PROXY_MANAGED"
         let lang = &claude_res.nodes[3];
         assert!(lang.preview.as_deref().unwrap().ends_with("…\""));
 
-        // Gemini 嵌套托管键仅叶子标 managed
+        // Gemini 嵌套托管键仅叶子标 managed，顶层 mcpServers 整体标 managed
         fs::write(
             gemini_dir.join("settings.json"),
-            r#"{"security":{"auth":{"selectedType":"api-key","useExternal":true}},"model":{"name":"m"}}"#,
+            r#"{"security":{"auth":{"selectedType":"api-key","useExternal":true}},"model":{"name":"m"},"mcpServers":{"db":{"command":"mcp-srv"}}}"#,
         )
         .unwrap();
         let gemini_res = inspect_sync_extra_json_fields_with_rules(
@@ -6894,6 +7336,110 @@ api_key = "PROXY_MANAGED"
         assert!(!gemini_res.nodes[0].children[0].children[1].managed);
         assert!(!gemini_res.nodes[1].managed);
         assert!(gemini_res.nodes[1].children[0].managed);
+        assert_eq!(gemini_res.nodes[2].key, "mcpServers");
+        assert!(gemini_res.nodes[2].managed);
+        assert!(gemini_res.nodes[2].children.is_empty());
+        assert_eq!(gemini_res.nodes[2].preview, None);
+
+        // Qoder / OpenCode / ZCode / 独立 MCP 文件托管字段树检查
+        let qoder_dir = tmp.path().join(".qoder");
+        let opencode_dir = tmp.path().join("opencode");
+        let zcode_dir = tmp.path().join(".zcode");
+        let kimi_dir = tmp.path().join(".kimi-code");
+        fs::create_dir_all(&qoder_dir).unwrap();
+        fs::create_dir_all(&opencode_dir).unwrap();
+        fs::create_dir_all(zcode_dir.join("cli")).unwrap();
+        fs::create_dir_all(&kimi_dir).unwrap();
+
+        fs::write(
+            qoder_dir.join("settings.json"),
+            r#"{"mcpServers":{"db":{"command":"mcp-srv"}},"providers":{"p1":{"apiKey":"sk"}},"model":{"name":"auto","preferences":{"fast":true}},"hooks":{"Stop":[]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            opencode_dir.join("opencode.json"),
+            r#"{"mcp":{"db":{"type":"local"}},"provider":{"p1":{"apiKey":"sk"}},"model":"p1/m1","theme":"dark"}"#,
+        )
+        .unwrap();
+        fs::write(
+            zcode_dir.join("cli/config.json"),
+            r#"{"mcp":{"servers":{"db":{"command":"mcp-srv"}},"timeout":30},"editor":"vim"}"#,
+        )
+        .unwrap();
+        fs::write(
+            kimi_dir.join("mcp.json"),
+            r#"{"mcpServers":{"db":{"command":"mcp-srv"}},"version":2}"#,
+        )
+        .unwrap();
+
+        let extra_rules = vec![
+            ManagedConfigRule {
+                path: qoder_dir.join("settings.json"),
+                kind: ManagedConfigKind::QoderSettingsJson,
+            },
+            ManagedConfigRule {
+                path: opencode_dir.join("opencode.json"),
+                kind: ManagedConfigKind::OpenCodeConfigJson,
+            },
+            ManagedConfigRule {
+                path: zcode_dir.join("cli/config.json"),
+                kind: ManagedConfigKind::ZCodeCliConfigJson,
+            },
+            ManagedConfigRule {
+                path: kimi_dir.join("mcp.json"),
+                kind: ManagedConfigKind::McpServersJson,
+            },
+        ];
+
+        let qoder_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Qoder,
+            "settings.json",
+            |_| Ok(qoder_dir.clone()),
+            &extra_rules,
+        )
+        .unwrap();
+        assert!(qoder_res.has_managed_fields);
+        assert!(qoder_res.nodes[0].managed && qoder_res.nodes[0].children.is_empty());
+        assert!(qoder_res.nodes[1].managed && qoder_res.nodes[1].children.is_empty());
+        assert!(!qoder_res.nodes[2].managed);
+        assert!(qoder_res.nodes[2].children[0].managed);
+        assert!(!qoder_res.nodes[2].children[1].managed);
+        assert!(!qoder_res.nodes[3].managed);
+
+        let opencode_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Opencode,
+            "opencode.json",
+            |_| Ok(opencode_dir.clone()),
+            &extra_rules,
+        )
+        .unwrap();
+        assert!(opencode_res.nodes[0].managed && opencode_res.nodes[0].children.is_empty());
+        assert!(opencode_res.nodes[1].managed && opencode_res.nodes[1].children.is_empty());
+        assert!(opencode_res.nodes[2].managed);
+        assert!(!opencode_res.nodes[3].managed);
+
+        let zcode_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Zcode,
+            "cli/config.json",
+            |_| Ok(zcode_dir.clone()),
+            &extra_rules,
+        )
+        .unwrap();
+        assert!(!zcode_res.nodes[0].managed);
+        assert!(zcode_res.nodes[0].children[0].managed);
+        assert!(zcode_res.nodes[0].children[0].children.is_empty());
+        assert!(!zcode_res.nodes[0].children[1].managed);
+        assert!(!zcode_res.nodes[1].managed);
+
+        let kimi_mcp_res = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Kimi,
+            "mcp.json",
+            |_| Ok(kimi_dir.clone()),
+            &extra_rules,
+        )
+        .unwrap();
+        assert!(kimi_mcp_res.nodes[0].managed && kimi_mcp_res.nodes[0].children.is_empty());
+        assert!(!kimi_mcp_res.nodes[1].managed);
 
         // Antigravity 顶层托管对象不展开内部子节点
         fs::write(
@@ -6938,6 +7484,649 @@ api_key = "PROXY_MANAGED"
             "array.json",
             |_| Ok(claude_dir.clone()),
             &[],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn all_agent_json_managed_configs_strip_and_merge_mcp_and_providers() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+
+        let src_gemini = src_tmp.path().join(".gemini");
+        let dst_gemini = dst_tmp.path().join(".gemini");
+        let src_qoder = src_tmp.path().join(".qoder");
+        let dst_qoder = dst_tmp.path().join(".qoder");
+        let src_opencode = src_tmp.path().join("opencode");
+        let dst_opencode = dst_tmp.path().join("opencode");
+        let src_zcode = src_tmp.path().join(".zcode");
+        let dst_zcode = dst_tmp.path().join(".zcode");
+        let src_kimi = src_tmp.path().join(".kimi-code");
+        let dst_kimi = dst_tmp.path().join(".kimi-code");
+
+        for dir in [
+            &src_gemini,
+            &dst_gemini,
+            &src_qoder,
+            &dst_qoder,
+            &src_opencode,
+            &dst_opencode,
+            &src_zcode.join("cli"),
+            &dst_zcode.join("cli"),
+            &src_kimi,
+            &dst_kimi,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        fs::write(
+            src_gemini.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"api-key"}},"model":{"name":"gemini-remote"},"mcpServers":{"remote_mcp":{"command":"npx"}},"ui":{"theme":"dark"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dst_gemini.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"oauth-personal"}},"model":{"name":"gemini-local"},"mcpServers":{"local_mcp":{"command":"local-mcp"}},"ui":{"theme":"light"}}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            src_qoder.join("settings.json"),
+            r#"{"mcpServers":{"remote_qoder":{"command":"npx"}},"providers":{"custom":{"apiKey":"sk-remote"}},"model":{"name":"custom/m1","preferences":{"fast":true}},"hooks":{"Stop":[{"cmd":"echo"}]},"permissions":{"trust":["/workspace/a"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dst_qoder.join("settings.json"),
+            r#"{"mcpServers":{"local_qoder":{"command":"local-mcp"}},"providers":{"local":{"apiKey":"sk-local"}},"model":{"name":"auto","preferences":{"fast":false}},"permissions":{"trust":["/workspace/local"]},"stale":true}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            src_opencode.join("opencode.json"),
+            r#"{"mcp":{"remote_srv":{"type":"local"}},"provider":{"p1":{"apiKey":"sk-remote"}},"model":"p1/m1","theme":"tokyo","plugin":["my-plugin"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dst_opencode.join("opencode.json"),
+            r#"{"mcp":{"local_srv":{"type":"remote"}},"provider":{"local":{"apiKey":"sk-local"}},"model":"local/m0","theme":"light"}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            src_zcode.join("cli/config.json"),
+            r#"{"mcp":{"servers":{"remote_z":{"command":"npx"}},"timeout":60},"editor":"helix"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dst_zcode.join("cli/config.json"),
+            r#"{"mcp":{"servers":{"local_z":{"command":"local-mcp"}},"timeout":10},"editor":"vim"}"#,
+        )
+        .unwrap();
+
+        // 独立 MCP JSON（含同文件非托管键，并验证目标端 0 字节文件可安全合并）
+        fs::write(
+            src_kimi.join("mcp.json"),
+            r#"{"mcpServers":{"remote_k":{"command":"npx"}},"version":7}"#,
+        )
+        .unwrap();
+        fs::write(dst_kimi.join("mcp.json"), "").unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Gemini, "settings.json", true),
+            SyncExtraPathEntry {
+                root: SyncExtraRoot::Qoder,
+                path: "settings.json".to_string(),
+                enabled: true,
+                json_filter: Some(SyncExtraJsonFilter {
+                    mode: SyncExtraJsonFilterMode::Exclude,
+                    paths: vec![vec!["permissions".to_string()]],
+                }),
+            },
+            entry(SyncExtraRoot::Opencode, "opencode.json", true),
+            entry(SyncExtraRoot::Zcode, "cli/config.json", true),
+            entry(SyncExtraRoot::Kimi, "mcp.json", true),
+        ];
+
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_gemini.join("settings.json"),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: src_qoder.join("settings.json"),
+                kind: ManagedConfigKind::QoderSettingsJson,
+            },
+            ManagedConfigRule {
+                path: src_opencode.join("opencode.json"),
+                kind: ManagedConfigKind::OpenCodeConfigJson,
+            },
+            ManagedConfigRule {
+                path: src_zcode.join("cli/config.json"),
+                kind: ManagedConfigKind::ZCodeCliConfigJson,
+            },
+            ManagedConfigRule {
+                path: src_kimi.join("mcp.json"),
+                kind: ManagedConfigKind::McpServersJson,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_gemini.join("settings.json"),
+                kind: ManagedConfigKind::GeminiSettingsJson,
+            },
+            ManagedConfigRule {
+                path: dst_qoder.join("settings.json"),
+                kind: ManagedConfigKind::QoderSettingsJson,
+            },
+            ManagedConfigRule {
+                path: dst_opencode.join("opencode.json"),
+                kind: ManagedConfigKind::OpenCodeConfigJson,
+            },
+            ManagedConfigRule {
+                path: dst_zcode.join("cli/config.json"),
+                kind: ManagedConfigKind::ZCodeCliConfigJson,
+            },
+            ManagedConfigRule {
+                path: dst_kimi.join("mcp.json"),
+                kind: ManagedConfigKind::McpServersJson,
+            },
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Gemini => Ok(src_gemini.clone()),
+                SyncExtraRoot::Qoder => Ok(src_qoder.clone()),
+                SyncExtraRoot::Opencode => Ok(src_opencode.clone()),
+                SyncExtraRoot::Zcode => Ok(src_zcode.clone()),
+                SyncExtraRoot::Kimi => Ok(src_kimi.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+
+        let archived_gemini: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Gemini, "settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_gemini.get("mcpServers").is_none());
+        assert_eq!(archived_gemini["ui"]["theme"], "dark");
+
+        let archived_qoder: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Qoder, "settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_qoder.get("mcpServers").is_none());
+        assert!(archived_qoder.get("providers").is_none());
+        assert!(archived_qoder["model"].get("name").is_none());
+        assert_eq!(archived_qoder["model"]["preferences"]["fast"], true);
+        assert!(archived_qoder.get("permissions").is_none());
+
+        let archived_opencode: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Opencode, "opencode.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_opencode.get("mcp").is_none());
+        assert!(archived_opencode.get("provider").is_none());
+        assert!(archived_opencode.get("model").is_none());
+        assert_eq!(archived_opencode["theme"], "tokyo");
+
+        let archived_zcode: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Zcode, "cli/config.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(archived_zcode["mcp"].get("servers").is_none());
+        assert_eq!(archived_zcode["mcp"]["timeout"], 60);
+
+        let archived_kimi: Value = serde_json::from_str(
+            &fs::read_to_string(staged.entry_source(SyncExtraRoot::Kimi, "mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(archived_kimi.get("mcpServers").is_none());
+        assert_eq!(archived_kimi["version"], 7);
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Gemini => Ok(dst_gemini.clone()),
+                SyncExtraRoot::Qoder => Ok(dst_qoder.clone()),
+                SyncExtraRoot::Opencode => Ok(dst_opencode.clone()),
+                SyncExtraRoot::Zcode => Ok(dst_zcode.clone()),
+                SyncExtraRoot::Kimi => Ok(dst_kimi.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 5);
+        backup.commit();
+
+        let merged_gemini: Value =
+            serde_json::from_str(&fs::read_to_string(dst_gemini.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            merged_gemini["mcpServers"]["local_mcp"]["command"],
+            "local-mcp"
+        );
+        assert!(merged_gemini["mcpServers"].get("remote_mcp").is_none());
+        assert_eq!(merged_gemini["ui"]["theme"], "dark");
+
+        let merged_qoder: Value =
+            serde_json::from_str(&fs::read_to_string(dst_qoder.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            merged_qoder["mcpServers"]["local_qoder"]["command"],
+            "local-mcp"
+        );
+        assert_eq!(merged_qoder["providers"]["local"]["apiKey"], "sk-local");
+        assert_eq!(merged_qoder["model"]["name"], "auto");
+        assert_eq!(merged_qoder["model"]["preferences"]["fast"], true);
+        assert_eq!(merged_qoder["permissions"]["trust"][0], "/workspace/local");
+        assert!(merged_qoder.get("stale").is_none());
+        assert_eq!(merged_qoder["hooks"]["Stop"][0]["cmd"], "echo");
+
+        let merged_opencode: Value =
+            serde_json::from_str(&fs::read_to_string(dst_opencode.join("opencode.json")).unwrap())
+                .unwrap();
+        assert_eq!(merged_opencode["mcp"]["local_srv"]["type"], "remote");
+        assert_eq!(merged_opencode["provider"]["local"]["apiKey"], "sk-local");
+        assert_eq!(merged_opencode["model"], "local/m0");
+        assert_eq!(merged_opencode["theme"], "tokyo");
+        assert_eq!(merged_opencode["plugin"][0], "my-plugin");
+
+        let merged_zcode: Value =
+            serde_json::from_str(&fs::read_to_string(dst_zcode.join("cli/config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            merged_zcode["mcp"]["servers"]["local_z"]["command"],
+            "local-mcp"
+        );
+        assert_eq!(merged_zcode["mcp"]["timeout"], 60);
+        assert_eq!(merged_zcode["editor"], "helix");
+
+        let merged_kimi: Value =
+            serde_json::from_str(&fs::read_to_string(dst_kimi.join("mcp.json")).unwrap()).unwrap();
+        assert!(merged_kimi.get("mcpServers").is_none());
+        assert_eq!(merged_kimi["version"], 7);
+
+        // 二次还原完全幂等
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Gemini => Ok(dst_gemini.clone()),
+                SyncExtraRoot::Qoder => Ok(dst_qoder.clone()),
+                SyncExtraRoot::Opencode => Ok(dst_opencode.clone()),
+                SyncExtraRoot::Zcode => Ok(dst_zcode.clone()),
+                SyncExtraRoot::Kimi => Ok(dst_kimi.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+    }
+
+    #[test]
+    fn toml_managed_configs_strip_and_merge_mcp_and_kimi_providers() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+
+        let src_codex = src_tmp.path().join(".codex");
+        let dst_codex = dst_tmp.path().join(".codex");
+        let src_grok = src_tmp.path().join(".grok");
+        let dst_grok = dst_tmp.path().join(".grok");
+        let src_kimi = src_tmp.path().join(".kimi-code");
+        let dst_kimi = dst_tmp.path().join(".kimi-code");
+        for dir in [
+            &src_codex, &dst_codex, &src_grok, &dst_grok, &src_kimi, &dst_kimi,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        fs::write(
+            src_codex.join("config.toml"),
+            "approval_policy = \"on-request\"\n\n[mcp_servers.remote_db]\ncommand = \"npx\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_codex.join("config.toml"),
+            "approval_policy = \"never\"\n\n[mcp_servers.local_db]\ncommand = \"local-mcp\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            src_grok.join("config.toml"),
+            "theme = \"dark\"\n\n[mcp_servers.remote_grok]\ncommand = \"npx\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_grok.join("config.toml"),
+            "theme = \"light\"\n\n[mcp_servers.local_grok]\ncommand = \"local-mcp\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            src_kimi.join("config.toml"),
+            "default_model = \"remote/m1\"\ntheme = \"dark\"\n\n[loop_control]\nmax_steps = 50\n\n[providers.remote]\ntype = \"kimi\"\napi_key = \"sk-remote\"\n\n[models.\"remote/m1\"]\nprovider = \"remote\"\nmodel = \"k2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_kimi.join("config.toml"),
+            "default_model = \"local/m0\"\r\ntheme = \"light\"\r\n\r\n[providers.local]\r\ntype = \"kimi\"\r\napi_key = \"sk-local\"\r\n\r\n[models.\"local/m0\"]\r\nprovider = \"local\"\r\nmodel = \"k1\"\r\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Codex, "config.toml", true),
+            entry(SyncExtraRoot::Grokbuild, "config.toml", true),
+            entry(SyncExtraRoot::Kimi, "config.toml", true),
+        ];
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_codex.join("config.toml"),
+                kind: ManagedConfigKind::CodexConfigToml,
+            },
+            ManagedConfigRule {
+                path: src_grok.join("config.toml"),
+                kind: ManagedConfigKind::GrokConfigToml,
+            },
+            ManagedConfigRule {
+                path: src_kimi.join("config.toml"),
+                kind: ManagedConfigKind::KimiConfigToml,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_codex.join("config.toml"),
+                kind: ManagedConfigKind::CodexConfigToml,
+            },
+            ManagedConfigRule {
+                path: dst_grok.join("config.toml"),
+                kind: ManagedConfigKind::GrokConfigToml,
+            },
+            ManagedConfigRule {
+                path: dst_kimi.join("config.toml"),
+                kind: ManagedConfigKind::KimiConfigToml,
+            },
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Codex => Ok(src_codex.clone()),
+                SyncExtraRoot::Grokbuild => Ok(src_grok.clone()),
+                SyncExtraRoot::Kimi => Ok(src_kimi.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        assert!(
+            !fs::read_to_string(staged.entry_source(SyncExtraRoot::Codex, "config.toml"))
+                .unwrap()
+                .contains("mcp_servers")
+        );
+        assert!(
+            !fs::read_to_string(staged.entry_source(SyncExtraRoot::Grokbuild, "config.toml"))
+                .unwrap()
+                .contains("mcp_servers")
+        );
+        let archived_kimi =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Kimi, "config.toml")).unwrap();
+        assert!(!archived_kimi.contains("sk-remote"));
+        assert!(!archived_kimi.contains("default_model"));
+        assert!(!archived_kimi.contains("providers"));
+        assert!(!archived_kimi.contains("models"));
+        assert!(archived_kimi.contains("max_steps = 50"));
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Codex => Ok(dst_codex.clone()),
+                SyncExtraRoot::Grokbuild => Ok(dst_grok.clone()),
+                SyncExtraRoot::Kimi => Ok(dst_kimi.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 3);
+        backup.commit();
+
+        let merged_codex: DocumentMut = fs::read_to_string(dst_codex.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(merged_codex["approval_policy"].as_str(), Some("on-request"));
+        assert_eq!(
+            merged_codex["mcp_servers"]["local_db"]["command"].as_str(),
+            Some("local-mcp")
+        );
+        assert!(merged_codex["mcp_servers"].get("remote_db").is_none());
+
+        let merged_grok: DocumentMut = fs::read_to_string(dst_grok.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(merged_grok["theme"].as_str(), Some("dark"));
+        assert_eq!(
+            merged_grok["mcp_servers"]["local_grok"]["command"].as_str(),
+            Some("local-mcp")
+        );
+        assert!(merged_grok["mcp_servers"].get("remote_grok").is_none());
+
+        let merged_kimi_raw = fs::read_to_string(dst_kimi.join("config.toml")).unwrap();
+        assert!(merged_kimi_raw.contains("\r\n"));
+        let merged_kimi: DocumentMut = merged_kimi_raw.parse().unwrap();
+        assert_eq!(merged_kimi["theme"].as_str(), Some("dark"));
+        assert_eq!(
+            merged_kimi["loop_control"]["max_steps"].as_integer(),
+            Some(50)
+        );
+        assert_eq!(merged_kimi["default_model"].as_str(), Some("local/m0"));
+        assert_eq!(
+            merged_kimi["providers"]["local"]["api_key"].as_str(),
+            Some("sk-local")
+        );
+        assert!(merged_kimi["providers"].get("remote").is_none());
+        assert!(merged_kimi["models"].get("local/m0").is_some());
+
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Codex => Ok(dst_codex.clone()),
+                SyncExtraRoot::Grokbuild => Ok(dst_grok.clone()),
+                SyncExtraRoot::Kimi => Ok(dst_kimi.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+    }
+
+    #[test]
+    fn yaml_managed_configs_strip_and_merge_preserving_comments_and_rejecting_flow() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+
+        let src_hermes = src_tmp.path().join(".hermes");
+        let dst_hermes = dst_tmp.path().join(".hermes");
+        let src_mcode = src_tmp.path().join(".minimax");
+        let dst_mcode = dst_tmp.path().join(".minimax");
+        for dir in [&src_hermes, &dst_hermes, &src_mcode, &dst_mcode] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        fs::write(
+            src_hermes.join("config.yaml"),
+            "# Hermes global\nmodel:\n  provider: remote\n  default: remote/m1\n\n# Agent settings\nagent:\n  max_turns: 80\n\ncustom_providers:\n  - name: remote\n    api_key: sk-remote\n\nmcp_servers:\n  remote_mcp:\n    command: npx\n...\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_hermes.join("config.yaml"),
+            "\u{feff}agent:\r\n  max_turns: 20\r\n\r\nmodel:\r\n  provider: local\r\n  default: local/m0\r\n\r\nmcp_servers:\r\n  local_mcp:\r\n    command: local-mcp\r\n",
+        )
+        .unwrap();
+
+        fs::write(
+            src_mcode.join("config.yaml"),
+            "theme: dark\ncustom_provider:\n  remote:\n    apiKey: sk-remote\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_mcode.join("config.yaml"),
+            "theme: light\ncustom_provider:\n  local:\n    apiKey: sk-local\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            entry(SyncExtraRoot::Hermes, "config.yaml", true),
+            entry(SyncExtraRoot::Mcode, "config.yaml", true),
+        ];
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_hermes.join("config.yaml"),
+                kind: ManagedConfigKind::HermesConfigYaml,
+            },
+            ManagedConfigRule {
+                path: src_mcode.join("config.yaml"),
+                kind: ManagedConfigKind::MCodeConfigYaml,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_hermes.join("config.yaml"),
+                kind: ManagedConfigKind::HermesConfigYaml,
+            },
+            ManagedConfigRule {
+                path: dst_mcode.join("config.yaml"),
+                kind: ManagedConfigKind::MCodeConfigYaml,
+            },
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Hermes => Ok(src_hermes.clone()),
+                SyncExtraRoot::Mcode => Ok(src_mcode.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_hermes =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Hermes, "config.yaml")).unwrap();
+        assert!(!archived_hermes.contains("sk-remote"));
+        assert!(!archived_hermes.contains("mcp_servers"));
+        assert!(!archived_hermes.contains("custom_providers"));
+        assert!(!archived_hermes.contains("provider: remote"));
+        assert!(archived_hermes.contains("# Agent settings"));
+        assert!(archived_hermes.contains("max_turns: 80"));
+
+        let archived_mcode =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Mcode, "config.yaml")).unwrap();
+        assert!(!archived_mcode.contains("custom_provider"));
+        assert!(!archived_mcode.contains("sk-remote"));
+        assert!(archived_mcode.contains("theme: dark"));
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Hermes => Ok(dst_hermes.clone()),
+                SyncExtraRoot::Mcode => Ok(dst_mcode.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 2);
+        backup.commit();
+
+        let merged_hermes_raw = fs::read_to_string(dst_hermes.join("config.yaml")).unwrap();
+        assert!(merged_hermes_raw.starts_with('\u{feff}'));
+        assert!(merged_hermes_raw.contains("\r\n"));
+        assert!(merged_hermes_raw.contains("# Agent settings"));
+        let merged_hermes: serde_yaml::Value =
+            serde_yaml::from_str(merged_hermes_raw.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(merged_hermes["agent"]["max_turns"].as_i64(), Some(80));
+        assert_eq!(merged_hermes["model"]["provider"].as_str(), Some("local"));
+        assert_eq!(
+            merged_hermes["mcp_servers"]["local_mcp"]["command"].as_str(),
+            Some("local-mcp")
+        );
+        assert!(merged_hermes.get("custom_providers").is_none());
+
+        let merged_mcode_raw = fs::read_to_string(dst_mcode.join("config.yaml")).unwrap();
+        let merged_mcode: serde_yaml::Value = serde_yaml::from_str(&merged_mcode_raw).unwrap();
+        assert_eq!(merged_mcode["theme"].as_str(), Some("dark"));
+        assert_eq!(
+            merged_mcode["custom_provider"]["local"]["apiKey"].as_str(),
+            Some("sk-local")
+        );
+
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Hermes => Ok(dst_hermes.clone()),
+                SyncExtraRoot::Mcode => Ok(dst_mcode.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+
+        // 非块级流式 YAML 或带引号顶层托管键应硬报错，不静默放行或改坏本地文件
+        let flow_path = src_hermes.join("config.yaml");
+        assert!(strip_yaml_config_bytes(
+            ManagedConfigKind::HermesConfigYaml,
+            &flow_path,
+            b"{mcp_servers: {a: 1}, agent: {max_turns: 10}}\n",
+        )
+        .is_err());
+        assert!(strip_yaml_config_bytes(
+            ManagedConfigKind::HermesConfigYaml,
+            &flow_path,
+            b"\"mcp_servers\":\n  a:\n    command: npx\n",
+        )
+        .is_err());
+        assert!(strip_yaml_config_bytes(
+            ManagedConfigKind::HermesConfigYaml,
+            &flow_path,
+            b"- not-a-mapping\n",
         )
         .is_err());
     }

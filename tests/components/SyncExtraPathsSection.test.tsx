@@ -1290,4 +1290,69 @@ describe("SyncExtraPathsSection", () => {
       ]);
     });
   });
+
+  it("does not attach virtual children under a managed parent node when legacy rules contain nested paths", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      {
+        root: "qoder",
+        path: "settings.json",
+        enabled: true,
+        jsonFilter: {
+          mode: "exclude",
+          paths: [["mcpServers", "example_server"], ["permissions"]],
+        },
+      },
+    ]);
+    settingsApiMock.inspectSyncExtraJsonFields.mockResolvedValue({
+      root: "qoder",
+      path: "settings.json",
+      resolvedPath: "/home/user/.qoder/settings.json",
+      exists: true,
+      hasManagedFields: true,
+      truncated: false,
+      nodes: [
+        {
+          key: "mcpServers",
+          path: ["mcpServers"],
+          valueKind: "object",
+          itemCount: 2,
+          managed: true,
+          children: [],
+        },
+        {
+          key: "permissions",
+          path: ["permissions"],
+          valueKind: "object",
+          itemCount: 1,
+          managed: false,
+          children: [],
+        },
+      ],
+    } satisfies SyncExtraJsonInspectResult);
+
+    renderSection();
+    const select = await screen.findByTestId("sync-extra-root-select");
+    fireEvent.change(select, { target: { value: "qoder" } });
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:settings.json",
+      }),
+    );
+
+    const managedCheckbox = await screen.findByLabelText(
+      "settings.syncExtraPaths.jsonFilter.toggleField:mcpServers",
+    );
+    expect(managedCheckbox).toBeDisabled();
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.expandNode:mcpServers",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "settings.syncExtraPaths.jsonFilter.badgeMissingLocally",
+      ),
+    ).not.toBeInTheDocument();
+  });
 });

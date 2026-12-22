@@ -132,6 +132,9 @@ function mergeVirtualPathsIntoTree(
         level.push(existing);
       }
       if (!isLeaf) {
+        if (existing.managed) {
+          break;
+        }
         if (!existing.children) {
           existing.children = [];
         }
