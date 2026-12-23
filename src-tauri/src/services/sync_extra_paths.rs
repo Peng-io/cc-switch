@@ -5197,11 +5197,13 @@ fn parse_yaml_top_level_key(line: &str) -> Option<String> {
         }
         return None;
     }
-    let colon_pos = line.find(':')?;
-    let after = &line[colon_pos + 1..];
-    if !after.is_empty() && !after.starts_with([' ', '\t']) {
-        return None;
-    }
+    let colon_pos = line
+        .match_indices(':')
+        .find(|&(pos, _)| {
+            let after = &line[pos + 1..];
+            after.is_empty() || after.starts_with([' ', '\t'])
+        })
+        .map(|(pos, _)| pos)?;
     let key = &line[..colon_pos];
     if key.is_empty() || key != key.trim() || key.contains(['{', '}', '[', ']', ',']) {
         return None;
