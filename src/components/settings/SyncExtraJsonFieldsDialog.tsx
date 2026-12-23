@@ -127,7 +127,7 @@ function mergeVirtualPathsIntoTree(
           valueKind: isLeaf ? "null" : "object",
           managed: false,
           missingLocally: true,
-          children: isLeaf ? [] : [],
+          children: [],
         };
         level.push(existing);
       }
@@ -289,12 +289,22 @@ export function SyncExtraJsonFieldsDialog({
 
   const initialMode: SyncExtraJsonFilterMode =
     entry?.jsonFilter?.mode ?? "exclude";
+  const serializedInitialFilter = useMemo(
+    () =>
+      entry?.jsonFilter
+        ? JSON.stringify({
+            mode: entry.jsonFilter.mode,
+            paths: canonicalizeJsonPaths(entry.jsonFilter.paths),
+          })
+        : "",
+    [entry?.jsonFilter],
+  );
   const initialPaths: string[][] = useMemo(
     () =>
       entry?.jsonFilter?.paths
         ? canonicalizeJsonPaths(entry.jsonFilter.paths)
         : [],
-    [entry?.jsonFilter],
+    [serializedInitialFilter],
   );
 
   const mode = isStateAligned ? draftState.mode : initialMode;
@@ -308,23 +318,26 @@ export function SyncExtraJsonFieldsDialog({
   const submitError = isStateAligned ? draftState.submitError : null;
 
   useEffect(() => {
-    if (!open || !entry) {
+    if (!open || !entryIdentity) {
+      setDraftState({
+        identity: "",
+        mode: "exclude",
+        paths: [],
+        initialSavedPaths: [],
+        expandedKeys: new Set(),
+        submitError: null,
+      });
       return;
     }
-    const nextMode: SyncExtraJsonFilterMode =
-      entry.jsonFilter?.mode ?? "exclude";
-    const nextPaths = entry.jsonFilter?.paths
-      ? canonicalizeJsonPaths(entry.jsonFilter.paths)
-      : [];
     setDraftState({
-      identity: `${entry.root}:${entry.path}`,
-      mode: nextMode,
-      paths: nextPaths,
-      initialSavedPaths: nextPaths,
-      expandedKeys: new Set(collectAncestorKeysForPaths(nextPaths)),
+      identity: entryIdentity,
+      mode: initialMode,
+      paths: initialPaths,
+      initialSavedPaths: initialPaths,
+      expandedKeys: new Set(collectAncestorKeysForPaths(initialPaths)),
       submitError: null,
     });
-  }, [open, entry]);
+  }, [open, entryIdentity, initialMode, serializedInitialFilter]);
 
   const {
     data: inspectResult,
@@ -343,10 +356,33 @@ export function SyncExtraJsonFieldsDialog({
     staleTime: 0,
   });
 
-  const virtualPathsPool = useMemo(
-    () => canonicalizeJsonPaths([...initialSavedPaths, ...draftPaths]),
-    [initialSavedPaths, draftPaths],
+  const supportsNested = inspectResult?.supportsNested ?? true;
+  const isInspectReady = !isLoading && !inspectError && Boolean(inspectResult);
+
+  const effectiveDraftPaths = useMemo(
+    () =>
+      supportsNested
+        ? draftPaths
+        : canonicalizeJsonPaths(draftPaths.filter((path) => path.length === 1)),
+    [draftPaths, supportsNested],
   );
+
+  const virtualPathsPool = useMemo(() => {
+    const savedForCurrentMode = mode === initialMode ? initialSavedPaths : [];
+    const combined = canonicalizeJsonPaths([
+      ...savedForCurrentMode,
+      ...effectiveDraftPaths,
+    ]);
+    return supportsNested
+      ? combined
+      : combined.filter((path) => path.length === 1);
+  }, [
+    mode,
+    initialMode,
+    initialSavedPaths,
+    effectiveDraftPaths,
+    supportsNested,
+  ]);
 
   const displayNodes = useMemo(
     () =>
@@ -465,11 +501,14 @@ export function SyncExtraJsonFieldsDialog({
   const handleToggleNode = (node: DisplayJsonNode, wantSynced: boolean) => {
     if (node.managed) return;
     updateDraft(({ mode: currentMode, paths: currentPaths }) => {
+      const normalizedCurrent = supportsNested
+        ? currentPaths
+        : currentPaths.filter((path) => path.length === 1);
       const shouldBeInRuleSet =
         currentMode === "include" ? wantSynced : !wantSynced;
       const nextPaths = shouldBeInRuleSet
-        ? addPathToRuleSet(currentPaths, node.path)
-        : removePathFromRuleSet(currentPaths, node.path, displayNodes);
+        ? addPathToRuleSet(normalizedCurrent, node.path)
+        : removePathFromRuleSet(normalizedCurrent, node.path, displayNodes);
       return { paths: nextPaths, submitError: null };
     });
   };
@@ -484,8 +523,8 @@ export function SyncExtraJsonFieldsDialog({
   };
 
   const handleSave = async () => {
-    if (!entry || isSaving) return;
-    if (mode === "include" && draftPaths.length === 0) {
+    if (!entry || isSaving || !isInspectReady) return;
+    if (mode === "include" && effectiveDraftPaths.length === 0) {
       updateDraft(() => ({
         submitError: t("settings.syncExtraPaths.jsonFilter.emptyIncludeError"),
       }));
@@ -493,9 +532,9 @@ export function SyncExtraJsonFieldsDialog({
     }
 
     const nextFilter: SyncExtraJsonFilter | undefined =
-      mode === "exclude" && draftPaths.length === 0
+      mode === "exclude" && effectiveDraftPaths.length === 0
         ? undefined
-        : { mode, paths: canonicalizeJsonPaths(draftPaths) };
+        : { mode, paths: canonicalizeJsonPaths(effectiveDraftPaths) };
 
     try {
       await onSave(nextFilter);
@@ -541,7 +580,7 @@ export function SyncExtraJsonFieldsDialog({
       const pathKey = encodeJsonPath(node.path);
       const hasChildren = Boolean(node.children && node.children.length > 0);
       const isExpanded = hasChildren && expandedKeys.has(pathKey);
-      const checkedState = getNodeCheckedState(node, mode, draftPaths);
+      const checkedState = getNodeCheckedState(node, mode, effectiveDraftPaths);
       const typeLabel = renderTypeBadge(node);
       const displayPath = formatJsonPath(node.path);
 
@@ -559,6 +598,7 @@ export function SyncExtraJsonFieldsDialog({
                 type="button"
                 onClick={() => handleToggleExpand(pathKey)}
                 className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-2 hover:bg-surface hover:text-fg-1"
+                aria-expanded={isExpanded}
                 aria-label={
                   isExpanded
                     ? t("settings.syncExtraPaths.jsonFilter.collapseNode", {
@@ -659,7 +699,10 @@ export function SyncExtraJsonFieldsDialog({
       );
     });
 
-  const canSave = !isSaving && !(mode === "include" && draftPaths.length === 0);
+  const canSave =
+    !isSaving &&
+    isInspectReady &&
+    !(mode === "include" && effectiveDraftPaths.length === 0);
 
   return (
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
@@ -705,7 +748,7 @@ export function SyncExtraJsonFieldsDialog({
               role="radio"
               aria-checked={mode === "exclude"}
               onClick={() => handleSwitchMode("exclude")}
-              disabled={isSaving}
+              disabled={isSaving || !isInspectReady}
               className={cn(
                 "rounded px-2.5 py-1 font-medium transition-colors",
                 mode === "exclude"
@@ -720,7 +763,7 @@ export function SyncExtraJsonFieldsDialog({
               role="radio"
               aria-checked={mode === "include"}
               onClick={() => handleSwitchMode("include")}
-              disabled={isSaving}
+              disabled={isSaving || !isInspectReady}
               className={cn(
                 "rounded px-2.5 py-1 font-medium transition-colors",
                 mode === "include"
@@ -733,7 +776,7 @@ export function SyncExtraJsonFieldsDialog({
           </div>
 
           <div className="flex items-center gap-1">
-            {selectableTopPaths.length > 0 && (
+            {isInspectReady && selectableTopPaths.length > 0 && (
               <>
                 <Button
                   type="button"
@@ -741,7 +784,7 @@ export function SyncExtraJsonFieldsDialog({
                   size="sm"
                   className="h-7 px-2 text-xs"
                   onClick={handleSelectAll}
-                  disabled={isSaving}
+                  disabled={isSaving || !isInspectReady}
                 >
                   {t("settings.syncExtraPaths.jsonFilter.selectAll")}
                 </Button>
@@ -751,7 +794,7 @@ export function SyncExtraJsonFieldsDialog({
                   size="sm"
                   className="h-7 px-2 text-xs"
                   onClick={handleSelectNone}
-                  disabled={isSaving}
+                  disabled={isSaving || !isInspectReady}
                 >
                   {t("settings.syncExtraPaths.jsonFilter.selectNone")}
                 </Button>
@@ -879,22 +922,22 @@ export function SyncExtraJsonFieldsDialog({
 
         <div className="flex-shrink-0 border-t border-border bg-subtle px-6 py-2.5 space-y-1.5">
           <div className="text-xs text-fg-2">
-            {draftPaths.length === 0
+            {effectiveDraftPaths.length === 0
               ? mode === "exclude"
                 ? t("settings.syncExtraPaths.jsonFilter.summarySyncAll")
                 : t("settings.syncExtraPaths.jsonFilter.emptyIncludeError")
               : mode === "exclude"
                 ? t("settings.syncExtraPaths.jsonFilter.summaryExclude", {
-                    count: draftPaths.length,
+                    count: effectiveDraftPaths.length,
                   })
                 : t("settings.syncExtraPaths.jsonFilter.summaryInclude", {
-                    count: draftPaths.length,
+                    count: effectiveDraftPaths.length,
                   })}
           </div>
 
-          {draftPaths.length > 0 && (
+          {effectiveDraftPaths.length > 0 && (
             <div className="flex max-h-20 flex-wrap gap-1.5 overflow-y-auto">
-              {draftPaths.map((rulePath) => {
+              {effectiveDraftPaths.map((rulePath) => {
                 const formatted = formatJsonPath(rulePath);
                 return (
                   <span

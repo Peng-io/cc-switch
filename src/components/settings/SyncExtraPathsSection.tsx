@@ -223,13 +223,18 @@ function isFilterableConfigPath(path: string): boolean {
   ) {
     return true;
   }
+  const lastDot = fileName.lastIndexOf(".");
+  if (lastDot <= 0) {
+    return false;
+  }
+  const ext = fileName.slice(lastDot + 1);
   return (
-    fileName.endsWith(".json") ||
-    fileName.endsWith(".jsonc") ||
-    fileName.endsWith(".json5") ||
-    fileName.endsWith(".toml") ||
-    fileName.endsWith(".yaml") ||
-    fileName.endsWith(".yml")
+    ext === "json" ||
+    ext === "jsonc" ||
+    ext === "json5" ||
+    ext === "toml" ||
+    ext === "yaml" ||
+    ext === "yml"
   );
 }
 

@@ -1107,7 +1107,7 @@
         "collapseAll": "Collapse all",
         "refresh": "Refresh field tree",
         "managedNotice": "This file contains provider, MCP, or proxy fields managed by CC Switch (locked). They are always preserved locally and never uploaded.",
-        "yamlTopLevelNotice": "YAML supports top-level field filtering only, preserving comments and original formatting.",
+        "yamlTopLevelNotice": "YAML supports top-level field filtering only. Only key-value pairs sync to the cloud; local comments and formatting are preserved.",
         "truncatedNotice": "This config file is deeply nested or large; some deeper nodes were truncated, though parent nodes can still be toggled as a whole.",
         "loadFailed": "Failed to inspect config fields: {{error}}",
         "fileNotFound": "This file does not exist on this device yet. Saved filter rules are shown below.",

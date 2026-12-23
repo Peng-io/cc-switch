@@ -1107,7 +1107,7 @@
         "collapseAll": "全部折叠",
         "refresh": "刷新字段树",
         "managedNotice": "此文件包含 CC Switch 托管的供应商、MCP 或代理字段（带锁标），无论如何筛选都始终自动保留本机值、不会上传。",
-        "yamlTopLevelNotice": "YAML 仅支持顶层字段筛选，同步时会自动保留注释与原有排版。",
+        "yamlTopLevelNotice": "YAML 仅支持顶层字段筛选；云端仅同步键值，本机注释与原有排版会自动保留。",
         "truncatedNotice": "该配置文件层级或字段数较多，已截断部分深层节点；未展开节点仍可按上级整体勾选。",
         "loadFailed": "读取配置字段失败：{{error}}",
         "fileNotFound": "当前设备尚未创建该文件；下方仅展示已保存的筛选规则。",

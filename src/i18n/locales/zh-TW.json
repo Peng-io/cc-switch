@@ -1107,7 +1107,7 @@
         "collapseAll": "全部摺疊",
         "refresh": "重新整理欄位樹",
         "managedNotice": "此檔案包含 CC Switch 託管的供應商、MCP 或代理欄位（帶鎖標），無論如何篩選皆始終保留本機值、不會上傳。",
-        "yamlTopLevelNotice": "YAML 僅支援頂層欄位篩選，同步時會自動保留註解與原有排版。",
+        "yamlTopLevelNotice": "YAML 僅支援頂層欄位篩選；雲端僅同步鍵值，本機註解與原有排版會自動保留。",
         "truncatedNotice": "此設定檔層級或欄位數較多，已截斷部分深層節點；未展開節點仍可按上層整體勾選。",
         "loadFailed": "讀取設定欄位失敗：{{error}}",
         "fileNotFound": "目前裝置尚未建立此檔案；下方僅顯示已儲存的篩選規則。",

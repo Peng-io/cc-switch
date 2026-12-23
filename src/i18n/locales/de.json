@@ -1107,7 +1107,7 @@
         "collapseAll": "Alle zuklappen",
         "refresh": "Feldbaum aktualisieren",
         "managedNotice": "Diese Datei enthält von CC Switch verwaltete Anbieter-, MCP- oder Proxy-Felder (gesperrt). Sie bleiben immer lokal erhalten und werden nie hochgeladen.",
-        "yamlTopLevelNotice": "YAML unterstützt nur das Filtern von Feldern auf oberster Ebene und behält Kommentare sowie die ursprüngliche Formatierung bei.",
+        "yamlTopLevelNotice": "YAML unterstützt nur das Filtern von Feldern auf oberster Ebene. Nur Schlüssel-Wert-Paare werden synchronisiert; lokale Kommentare und Formatierung bleiben erhalten.",
         "truncatedNotice": "Diese Konfigurationsdatei ist sehr tief verschachtelt oder groß; einige tiefere Knoten wurden gekürzt, übergeordnete Knoten können weiterhin als Ganzes umgeschaltet werden.",
         "loadFailed": "Konfigurationsfelder konnten nicht gelesen werden: {{error}}",
         "fileNotFound": "Diese Datei existiert auf diesem Gerät noch nicht. Gespeicherte Filterregeln werden unten angezeigt.",

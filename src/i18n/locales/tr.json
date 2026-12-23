@@ -1107,7 +1107,7 @@
         "collapseAll": "Tümünü daralt",
         "refresh": "Alan ağacını yenile",
         "managedNotice": "Bu dosya CC Switch tarafından yönetilen sağlayıcı, MCP veya proxy alanlarını (kilitli) içerir. Filtreden bağımsız olarak her zaman yerel korunur ve yüklenmez.",
-        "yamlTopLevelNotice": "YAML yalnızca üst düzey alan filtrelemeyi destekler; yorumları ve özgün biçimlendirmeyi korur.",
+        "yamlTopLevelNotice": "YAML yalnızca üst düzey alan filtrelemeyi destekler. Buluta yalnızca anahtar-değer çiftleri senkronize edilir; yerel yorumlar ve biçimlendirme korunur.",
         "truncatedNotice": "Bu yapılandırma dosyası çok derin veya büyük olduğundan bazı alt düğümler kırpıldı; üst düğümler yine bütünüyle seçilebilir.",
         "loadFailed": "Yapılandırma alanları okunamadı: {{error}}",
         "fileNotFound": "Bu dosya henüz bu cihazda yok. Yalnızca kayıtlı filtre kuralları aşağıda gösterilir.",

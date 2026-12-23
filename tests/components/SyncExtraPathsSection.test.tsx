@@ -312,6 +312,7 @@ describe("SyncExtraPathsSection", () => {
         "collapseAll",
         "refresh",
         "managedNotice",
+        "yamlTopLevelNotice",
         "truncatedNotice",
         "loadFailed",
         "fileNotFound",
@@ -1437,5 +1438,192 @@ describe("SyncExtraPathsSection", () => {
         name: "settings.syncExtraPaths.jsonFilter.expandAll",
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it("hides filter button for dot-only filenames, drops legacy nested paths on single-level formats, and guards mode switch and error states", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: ".json", enabled: true },
+      { root: "claude", path: "sub/.toml", enabled: true },
+      {
+        root: "claude",
+        path: "settings.json",
+        enabled: true,
+        jsonFilter: {
+          mode: "exclude",
+          paths: [["windowsLocalSecret"]],
+        },
+      },
+      {
+        root: "claude",
+        path: "config.yaml",
+        enabled: true,
+        jsonFilter: {
+          mode: "exclude",
+          paths: [["agent", "max_turns"], ["ui"]],
+        },
+      },
+      { root: "claude", path: "broken.json", enabled: true },
+    ]);
+    settingsApiMock.setSyncExtraPaths.mockImplementation(async (next) => next);
+    settingsApiMock.inspectSyncExtraJsonFields.mockImplementation(
+      async (_root, path): Promise<SyncExtraJsonInspectResult> => {
+        if (path === "broken.json") {
+          throw new Error("parse error");
+        }
+        if (path === "config.yaml") {
+          return {
+            root: "claude",
+            path,
+            resolvedPath: "/home/user/.claude/config.yaml",
+            format: "yaml",
+            supportsNested: false,
+            exists: true,
+            hasManagedFields: false,
+            truncated: false,
+            nodes: [
+              {
+                key: "agent",
+                path: ["agent"],
+                valueKind: "object",
+                itemCount: 1,
+                managed: false,
+                children: [],
+              },
+              {
+                key: "ui",
+                path: ["ui"],
+                valueKind: "object",
+                itemCount: 1,
+                managed: false,
+                children: [],
+              },
+            ],
+          };
+        }
+        return {
+          root: "claude",
+          path,
+          resolvedPath: "/home/user/.claude/settings.json",
+          format: "json",
+          supportsNested: true,
+          exists: true,
+          hasManagedFields: false,
+          truncated: false,
+          nodes: [
+            {
+              key: "theme",
+              path: ["theme"],
+              valueKind: "string",
+              preview: '"dark"',
+              managed: false,
+              children: [],
+            },
+          ],
+        };
+      },
+    );
+
+    renderSection();
+
+    // 纯后缀隐藏文件（.json / sub/.toml）不显示字段筛选按钮
+    expect(await screen.findByText(".json")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:.json",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:sub/.toml",
+      }),
+    ).not.toBeInTheDocument();
+
+    // 1. 切换模式后点「全选」，不会把原排除模式中的本地缺失键反向写入 include 白名单
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:settings.json",
+      }),
+    );
+    expect(await screen.findByText("theme")).toBeInTheDocument();
+    expect(screen.getAllByText("windowsLocalSecret").length).toBeGreaterThan(0);
+    fireEvent.click(
+      screen.getByRole("radio", {
+        name: "settings.syncExtraPaths.jsonFilter.modeInclude",
+      }),
+    );
+    expect(screen.queryByText("windowsLocalSecret")).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.selectAll",
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.save",
+      }),
+    );
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalled();
+    });
+    const savedAfterSwitch =
+      settingsApiMock.setSyncExtraPaths.mock.calls[0][0].find(
+        (e: { path: string }) => e.path === "settings.json",
+      );
+    expect(savedAfterSwitch.jsonFilter).toEqual({
+      mode: "include",
+      paths: [["theme"]],
+    });
+
+    // 2. 单层格式（YAML supportsNested: false）不挂载历史嵌套路径，保存时仅保留顶层路径
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:config.yaml",
+      }),
+    );
+    expect(
+      await screen.findByText(
+        "settings.syncExtraPaths.jsonFilter.yamlTopLevelNotice",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.expandNode:agent",
+      }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.save",
+      }),
+    );
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledTimes(2);
+    });
+    const savedYaml = settingsApiMock.setSyncExtraPaths.mock.calls[1][0].find(
+      (e: { path: string }) => e.path === "config.yaml",
+    );
+    expect(savedYaml.jsonFilter).toEqual({
+      mode: "exclude",
+      paths: [["ui"]],
+    });
+
+    // 3. 检视失败时禁用保存与模式切换按钮
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:broken.json",
+      }),
+    );
+    expect(
+      await screen.findByText("settings.syncExtraPaths.jsonFilter.loadFailed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.save",
+      }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("radio", {
+        name: "settings.syncExtraPaths.jsonFilter.modeInclude",
+      }),
+    ).toBeDisabled();
   });
 });
