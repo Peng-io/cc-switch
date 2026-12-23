@@ -1018,7 +1018,7 @@
       "filterFields": "Felder",
       "filterBadgeExclude": "{{count}} ausgeschlossen",
       "filterBadgeInclude": "Nur {{count}}",
-      "configureJsonFilter": "JSON-Feldfilter für {{path}} konfigurieren",
+      "configureJsonFilter": "Feldfilter für {{path}} konfigurieren",
       "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       },
       "jsonFilter": {
-        "title": "JSON-Feldfilter · {{root}} / {{path}}",
+        "title": "Feldfilter · {{root}} / {{path}}",
         "description": "Wählen Sie die Felder für die Cloud-Synchronisierung aus. Nicht ausgewählte Felder werden beim Hochladen entfernt und beim Herunterladen lokal behalten.",
         "modeLabel": "Feldfilter-Modus",
         "modeExclude": "Ausschließen (Empfohlen)",
@@ -1107,10 +1107,11 @@
         "collapseAll": "Alle zuklappen",
         "refresh": "Feldbaum aktualisieren",
         "managedNotice": "Diese Datei enthält von CC Switch verwaltete Anbieter-, MCP- oder Proxy-Felder (gesperrt). Sie bleiben immer lokal erhalten und werden nie hochgeladen.",
-        "truncatedNotice": "Diese JSON-Datei ist sehr tief verschachtelt oder groß; einige tiefere Knoten wurden gekürzt, übergeordnete Knoten können weiterhin als Ganzes umgeschaltet werden.",
-        "loadFailed": "JSON-Felder konnten nicht gelesen werden: {{error}}",
+        "yamlTopLevelNotice": "YAML unterstützt nur das Filtern von Feldern auf oberster Ebene und behält Kommentare sowie die ursprüngliche Formatierung bei.",
+        "truncatedNotice": "Diese Konfigurationsdatei ist sehr tief verschachtelt oder groß; einige tiefere Knoten wurden gekürzt, übergeordnete Knoten können weiterhin als Ganzes umgeschaltet werden.",
+        "loadFailed": "Konfigurationsfelder konnten nicht gelesen werden: {{error}}",
         "fileNotFound": "Diese Datei existiert auf diesem Gerät noch nicht. Gespeicherte Filterregeln werden unten angezeigt.",
-        "emptyObject": "Keine Felder in diesem JSON-Objekt vorhanden",
+        "emptyObject": "Keine Felder in dieser Konfigurationsdatei vorhanden",
         "expandNode": "{{path}} aufklappen",
         "collapseNode": "{{path}} zuklappen",
         "toggleField": "Synchronisierung für Feld {{path}} umschalten",

@@ -1355,4 +1355,87 @@ describe("SyncExtraPathsSection", () => {
       ),
     ).not.toBeInTheDocument();
   });
+
+  it("enables field filtering for TOML, JSONC, YAML, and Dotenv files and displays YAML top-level notice", async () => {
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "config.toml", enabled: true },
+      { root: "claude", path: "opencode.jsonc", enabled: true },
+      { root: "claude", path: ".env", enabled: true },
+      { root: "claude", path: "config.yaml", enabled: true },
+      { root: "claude", path: "notes.md", enabled: true },
+    ]);
+    settingsApiMock.inspectSyncExtraJsonFields.mockResolvedValue({
+      root: "claude",
+      path: "config.yaml",
+      resolvedPath: "/home/user/.claude/config.yaml",
+      format: "yaml",
+      supportsNested: false,
+      exists: true,
+      hasManagedFields: true,
+      truncated: false,
+      nodes: [
+        {
+          key: "mcp_servers",
+          path: ["mcp_servers"],
+          valueKind: "object",
+          itemCount: 1,
+          managed: true,
+          children: [],
+        },
+        {
+          key: "agent",
+          path: ["agent"],
+          valueKind: "object",
+          itemCount: 2,
+          managed: false,
+          children: [],
+        },
+      ],
+    } satisfies SyncExtraJsonInspectResult);
+
+    renderSection();
+
+    expect(
+      await screen.findByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:config.toml",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:opencode.jsonc",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:.env",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:notes.md",
+      }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.configureJsonFilter:config.yaml",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "settings.syncExtraPaths.jsonFilter.yamlTopLevelNotice",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(
+        "settings.syncExtraPaths.jsonFilter.toggleField:mcp_servers",
+      ),
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", {
+        name: "settings.syncExtraPaths.jsonFilter.expandAll",
+      }),
+    ).not.toBeInTheDocument();
+  });
 });

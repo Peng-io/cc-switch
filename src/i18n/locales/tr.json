@@ -1018,7 +1018,7 @@
       "filterFields": "Alanlar",
       "filterBadgeExclude": "{{count}} hariç",
       "filterBadgeInclude": "Yalnızca {{count}}",
-      "configureJsonFilter": "{{path}} için JSON alan filtresini yapılandır",
+      "configureJsonFilter": "{{path}} için alan filtresini yapılandır",
       "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       },
       "jsonFilter": {
-        "title": "JSON Alan Filtresi · {{root}} / {{path}}",
+        "title": "Alan Filtresi · {{root}} / {{path}}",
         "description": "Bulut senkronizasyonuna dahil edilecek alanları işaretleyin. İşaretsiz alanlar yüklemede çıkarılır ve indirmede yerel olarak korunur.",
         "modeLabel": "Alan filtresi modu",
         "modeExclude": "Hariç Tut (Önerilen)",
@@ -1107,10 +1107,11 @@
         "collapseAll": "Tümünü daralt",
         "refresh": "Alan ağacını yenile",
         "managedNotice": "Bu dosya CC Switch tarafından yönetilen sağlayıcı, MCP veya proxy alanlarını (kilitli) içerir. Filtreden bağımsız olarak her zaman yerel korunur ve yüklenmez.",
-        "truncatedNotice": "Bu JSON dosyası çok derin veya büyük olduğundan bazı alt düğümler kırpıldı; üst düğümler yine bütünüyle seçilebilir.",
-        "loadFailed": "JSON alanları okunamadı: {{error}}",
+        "yamlTopLevelNotice": "YAML yalnızca üst düzey alan filtrelemeyi destekler; yorumları ve özgün biçimlendirmeyi korur.",
+        "truncatedNotice": "Bu yapılandırma dosyası çok derin veya büyük olduğundan bazı alt düğümler kırpıldı; üst düğümler yine bütünüyle seçilebilir.",
+        "loadFailed": "Yapılandırma alanları okunamadı: {{error}}",
         "fileNotFound": "Bu dosya henüz bu cihazda yok. Yalnızca kayıtlı filtre kuralları aşağıda gösterilir.",
-        "emptyObject": "Bu JSON nesnesinde görüntülenecek alan yok",
+        "emptyObject": "Bu yapılandırma dosyasında görüntülenecek alan yok",
         "expandNode": "{{path}} düğümünü genişlet",
         "collapseNode": "{{path}} düğümünü daralt",
         "toggleField": "{{path}} alanının senkronizasyonunu değiştir",

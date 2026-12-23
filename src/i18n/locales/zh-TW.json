@@ -1018,7 +1018,7 @@
       "filterFields": "欄位",
       "filterBadgeExclude": "排除 {{count}} 項",
       "filterBadgeInclude": "僅同步 {{count}} 項",
-      "configureJsonFilter": "設定 {{path}} 的 JSON 欄位篩選",
+      "configureJsonFilter": "設定 {{path}} 的欄位篩選",
       "confirmUploadItem": "自訂路徑（已啟用 {{count}} 項，extra.zip）",
       "hint": "路徑清單儲存在資料庫中並隨雲端同步下發至各裝置；僅支援相對路徑且自動略過符號連結。修改本機檔案後請手動點擊上傳（自動同步僅監聽資料庫變更），並避免加入 skills、快取、日誌或工作階段等大型目錄。",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch 會向此檔案同步供應商或 MCP 設定；仍可依需求勾選以同步其他欄位，但託管欄位會被覆蓋。"
       },
       "jsonFilter": {
-        "title": "JSON 欄位篩選 · {{root}} / {{path}}",
+        "title": "欄位篩選 · {{root}} / {{path}}",
         "description": "勾選需要參與雲端同步的欄位；未勾選的欄位會在上傳時自動剝離，下載時保留各裝置本機值。",
         "modeLabel": "欄位篩選模式",
         "modeExclude": "排除模式（推薦）",
@@ -1107,10 +1107,11 @@
         "collapseAll": "全部摺疊",
         "refresh": "重新整理欄位樹",
         "managedNotice": "此檔案包含 CC Switch 託管的供應商、MCP 或代理欄位（帶鎖標），無論如何篩選皆始終保留本機值、不會上傳。",
-        "truncatedNotice": "此 JSON 層級或欄位數較多，已截斷部分深層節點；未展開節點仍可按上層整體勾選。",
-        "loadFailed": "讀取 JSON 欄位失敗：{{error}}",
+        "yamlTopLevelNotice": "YAML 僅支援頂層欄位篩選，同步時會自動保留註解與原有排版。",
+        "truncatedNotice": "此設定檔層級或欄位數較多，已截斷部分深層節點；未展開節點仍可按上層整體勾選。",
+        "loadFailed": "讀取設定欄位失敗：{{error}}",
         "fileNotFound": "目前裝置尚未建立此檔案；下方僅顯示已儲存的篩選規則。",
-        "emptyObject": "此 JSON 物件暫無可顯示欄位",
+        "emptyObject": "此設定檔暫無可顯示欄位",
         "expandNode": "展開 {{path}}",
         "collapseNode": "摺疊 {{path}}",
         "toggleField": "切換欄位 {{path}} 的同步狀態",

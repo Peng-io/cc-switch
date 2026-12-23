@@ -504,10 +504,19 @@ export interface SyncExtraJsonFieldNode {
   children?: SyncExtraJsonFieldNode[];
 }
 
+export type SyncExtraConfigFormat =
+  | "json"
+  | "jsonc"
+  | "toml"
+  | "dotenv"
+  | "yaml";
+
 export interface SyncExtraJsonInspectResult {
   root: SyncExtraRoot;
   path: string;
   resolvedPath: string;
+  format?: SyncExtraConfigFormat;
+  supportsNested?: boolean;
   exists: boolean;
   hasManagedFields: boolean;
   truncated: boolean;

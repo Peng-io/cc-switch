@@ -1018,7 +1018,7 @@
       "filterFields": "字段",
       "filterBadgeExclude": "排除 {{count}} 项",
       "filterBadgeInclude": "仅同步 {{count}} 项",
-      "configureJsonFilter": "配置 {{path}} 的 JSON 字段筛选",
+      "configureJsonFilter": "配置 {{path}} 的字段筛选",
       "confirmUploadItem": "自定义路径（已启用 {{count}} 项，extra.zip）",
       "hint": "路径列表保存在数据库中并随云同步下发到各设备；仅支持相对路径且自动跳过符号链接。修改本地文件后请手动点击上传（自动同步仅监听数据库变更），并避免添加 skills、缓存、日志或会话等大目录。",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch 会向此文件同步供应商或 MCP 配置；仍可按需勾选以同步其他字段，但托管字段会被覆盖。"
       },
       "jsonFilter": {
-        "title": "JSON 字段筛选 · {{root}} / {{path}}",
+        "title": "字段筛选 · {{root}} / {{path}}",
         "description": "勾选需要参与云同步的字段；未勾选的字段将在上传时自动剥离，下载时保留各设备本地值。",
         "modeLabel": "字段筛选模式",
         "modeExclude": "排除模式（推荐）",
@@ -1107,10 +1107,11 @@
         "collapseAll": "全部折叠",
         "refresh": "刷新字段树",
         "managedNotice": "此文件包含 CC Switch 托管的供应商、MCP 或代理字段（带锁标），无论如何筛选都始终自动保留本机值、不会上传。",
-        "truncatedNotice": "该 JSON 层级或字段数较多，已截断部分深层节点；未展开节点仍可按上级整体勾选。",
-        "loadFailed": "读取 JSON 字段失败：{{error}}",
+        "yamlTopLevelNotice": "YAML 仅支持顶层字段筛选，同步时会自动保留注释与原有排版。",
+        "truncatedNotice": "该配置文件层级或字段数较多，已截断部分深层节点；未展开节点仍可按上级整体勾选。",
+        "loadFailed": "读取配置字段失败：{{error}}",
         "fileNotFound": "当前设备尚未创建该文件；下方仅展示已保存的筛选规则。",
-        "emptyObject": "该 JSON 对象暂无可展示字段",
+        "emptyObject": "该配置文件暂无可展示字段",
         "expandNode": "展开 {{path}}",
         "collapseNode": "折叠 {{path}}",
         "toggleField": "切换字段 {{path}} 的同步状态",

@@ -1018,7 +1018,7 @@
       "filterFields": "Поля",
       "filterBadgeExclude": "Искл. {{count}}",
       "filterBadgeInclude": "Только {{count}}",
-      "configureJsonFilter": "Настроить фильтр полей JSON для {{path}}",
+      "configureJsonFilter": "Настроить фильтр полей для {{path}}",
       "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       },
       "jsonFilter": {
-        "title": "Фильтр полей JSON · {{root}} / {{path}}",
+        "title": "Фильтр полей · {{root}} / {{path}}",
         "description": "Отметьте поля для облачной синхронизации. Снятые поля исключаются при загрузке и сохраняются локально при скачивании.",
         "modeLabel": "Режим фильтрации полей",
         "modeExclude": "Исключение (рекомендуется)",
@@ -1107,10 +1107,11 @@
         "collapseAll": "Свернуть все",
         "refresh": "Обновить дерево полей",
         "managedNotice": "Этот файл содержит поля провайдеров, MCP или прокси, управляемые CC Switch (со значком замка). Они всегда сохраняются локально и никогда не загружаются.",
-        "truncatedNotice": "Файл JSON слишком глубокий или большой; часть вложенных узлов скрыта, но родительские узлы можно переключать целиком.",
-        "loadFailed": "Не удалось прочитать поля JSON: {{error}}",
+        "yamlTopLevelNotice": "YAML поддерживает фильтрацию только полей верхнего уровня с сохранением комментариев и исходного форматирования.",
+        "truncatedNotice": "Файл конфигурации слишком глубокий или большой; часть вложенных узлов скрыта, но родительские узлы можно переключать целиком.",
+        "loadFailed": "Не удалось прочитать поля конфигурации: {{error}}",
         "fileNotFound": "Этот файл ещё не создан на устройстве. Ниже показаны только сохранённые правила фильтрации.",
-        "emptyObject": "В этом объекте JSON нет полей для отображения",
+        "emptyObject": "В этом файле конфигурации нет полей для отображения",
         "expandNode": "Развернуть {{path}}",
         "collapseNode": "Свернуть {{path}}",
         "toggleField": "Переключить синхронизацию поля {{path}}",

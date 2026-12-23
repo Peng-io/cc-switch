@@ -1018,7 +1018,7 @@
       "filterFields": "Fields",
       "filterBadgeExclude": "Exclude {{count}}",
       "filterBadgeInclude": "Only {{count}}",
-      "configureJsonFilter": "Configure JSON field filter for {{path}}",
+      "configureJsonFilter": "Configure field filter for {{path}}",
       "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       },
       "jsonFilter": {
-        "title": "JSON Field Filter · {{root}} / {{path}}",
+        "title": "Field Filter · {{root}} / {{path}}",
         "description": "Check the fields to include in cloud sync. Unchecked fields are stripped on upload and kept local on download.",
         "modeLabel": "Field filter mode",
         "modeExclude": "Exclude (Recommended)",
@@ -1107,10 +1107,11 @@
         "collapseAll": "Collapse all",
         "refresh": "Refresh field tree",
         "managedNotice": "This file contains provider, MCP, or proxy fields managed by CC Switch (locked). They are always preserved locally and never uploaded.",
-        "truncatedNotice": "This JSON file is deeply nested or large; some deeper nodes were truncated, though parent nodes can still be toggled as a whole.",
-        "loadFailed": "Failed to inspect JSON fields: {{error}}",
+        "yamlTopLevelNotice": "YAML supports top-level field filtering only, preserving comments and original formatting.",
+        "truncatedNotice": "This config file is deeply nested or large; some deeper nodes were truncated, though parent nodes can still be toggled as a whole.",
+        "loadFailed": "Failed to inspect config fields: {{error}}",
         "fileNotFound": "This file does not exist on this device yet. Saved filter rules are shown below.",
-        "emptyObject": "No fields to display in this JSON object",
+        "emptyObject": "No fields to display in this config file",
         "expandNode": "Expand {{path}}",
         "collapseNode": "Collapse {{path}}",
         "toggleField": "Toggle sync for field {{path}}",

@@ -814,6 +814,15 @@ export function SyncExtraJsonFieldsDialog({
             </div>
           )}
 
+          {inspectResult?.format === "yaml" && (
+            <div className="flex items-start gap-2 rounded-md border border-border bg-subtle px-3 py-2 text-xs text-fg-2">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                {t("settings.syncExtraPaths.jsonFilter.yamlTopLevelNotice")}
+              </span>
+            </div>
+          )}
+
           {inspectResult?.truncated && (
             <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
               {t("settings.syncExtraPaths.jsonFilter.truncatedNotice")}

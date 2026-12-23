@@ -1018,7 +1018,7 @@
       "filterFields": "필드",
       "filterBadgeExclude": "{{count}}개 제외",
       "filterBadgeInclude": "{{count}}개만 동기화",
-      "configureJsonFilter": "{{path}}의 JSON 필드 필터 설정",
+      "configureJsonFilter": "{{path}}의 필드 필터 설정",
       "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       },
       "jsonFilter": {
-        "title": "JSON 필드 필터 · {{root}} / {{path}}",
+        "title": "필드 필터 · {{root}} / {{path}}",
         "description": "클라우드 동기화에 포함할 필드를 선택하세요. 선택 해제된 필드는 업로드 시 제외되고 다운로드 시 로컬 값을 유지합니다.",
         "modeLabel": "필드 필터 모드",
         "modeExclude": "제외 모드(권장)",
@@ -1107,10 +1107,11 @@
         "collapseAll": "모두 접기",
         "refresh": "필드 트리 새로 고침",
         "managedNotice": "이 파일에는 CC Switch가 관리하는 공급자, MCP 또는 프록시 필드(잠금 표시)가 포함되어 있으며, 필터 설정과 무관하게 항상 로컬 값을 유지하고 업로드되지 않습니다.",
-        "truncatedNotice": "JSON 중첩이 깊거나 항목이 많아 일부 하위 노드가 생략되었습니다. 상위 노드 단위로 선택할 수 있습니다.",
-        "loadFailed": "JSON 필드 읽기 실패: {{error}}",
+        "yamlTopLevelNotice": "YAML은 최상위 필드 필터링만 지원하며 주석과 기존 서식을 그대로 유지합니다.",
+        "truncatedNotice": "설정 파일의 중첩이 깊거나 항목이 많아 일부 하위 노드가 생략되었습니다. 상위 노드 단위로 선택할 수 있습니다.",
+        "loadFailed": "설정 필드 읽기 실패: {{error}}",
         "fileNotFound": "이 기기에 아직 파일이 없습니다. 저장된 필터 규칙만 아래에 표시됩니다.",
-        "emptyObject": "표시할 JSON 필드가 없습니다",
+        "emptyObject": "표시할 설정 필드가 없습니다",
         "expandNode": "{{path}} 펼치기",
         "collapseNode": "{{path}} 접기",
         "toggleField": "{{path}} 필드 동기화 전환",

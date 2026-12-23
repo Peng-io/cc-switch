@@ -1018,7 +1018,7 @@
       "filterFields": "項目",
       "filterBadgeExclude": "{{count}} 件除外",
       "filterBadgeInclude": "{{count}} 件のみ",
-      "configureJsonFilter": "{{path}} の JSON フィールドフィルターを設定",
+      "configureJsonFilter": "{{path}} のフィールドフィルターを設定",
       "confirmUploadItem": "Custom paths ({{count}} enabled, extra.zip)",
       "hint": "The path list is stored in the database and synced across devices. Only relative paths are allowed and symlinks are skipped. After editing local files, upload manually (auto-sync only watches database changes) and avoid adding skills, caches, logs, or session histories.",
       "roots": {
@@ -1094,7 +1094,7 @@
         "hintBuiltinConfigTooltip": "CC Switch syncs provider or MCP settings into this file. You can still select it for other fields, but managed fields will be overwritten on restore."
       },
       "jsonFilter": {
-        "title": "JSON フィールドフィルター · {{root}} / {{path}}",
+        "title": "フィールドフィルター · {{root}} / {{path}}",
         "description": "クラウド同期に含めるフィールドにチェックを入れてください。チェックを外した項目はアップロード時に除外され、ダウンロード時はローカル値を維持します。",
         "modeLabel": "フィルターモード",
         "modeExclude": "除外モード（推奨）",
@@ -1107,10 +1107,11 @@
         "collapseAll": "すべて折りたたむ",
         "refresh": "フィールドツリーを更新",
         "managedNotice": "このファイルには CC Switch 管理下のプロバイダー／MCP／プロキシ項目（ロック表示）が含まれます。フィルター設定に関わらず常にローカル値を維持し、アップロードされません。",
+        "yamlTopLevelNotice": "YAML はトップレベル項目のみのフィルターに対応し、コメントや元の書式を保持します。",
         "truncatedNotice": "階層が深いか項目数が多いため、一部の深いノードを省略しました。親ノード単位での選択は引き続き可能です。",
-        "loadFailed": "JSON フィールドの読み込みに失敗しました: {{error}}",
+        "loadFailed": "設定フィールドの読み込みに失敗しました: {{error}}",
         "fileNotFound": "この端末にはまだファイルが存在しません。保存済みのフィルタールールのみ下に表示されます。",
-        "emptyObject": "表示できる JSON フィールドがありません",
+        "emptyObject": "表示できる設定フィールドがありません",
         "expandNode": "{{path}} を展開",
         "collapseNode": "{{path}} を折りたたむ",
         "toggleField": "フィールド {{path}} の同期を切り替え",

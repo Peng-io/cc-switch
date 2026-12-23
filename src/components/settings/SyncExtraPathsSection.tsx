@@ -212,8 +212,25 @@ function isNested(a: string, b: string): boolean {
   return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
-function isJsonFilePath(path: string): boolean {
-  return path.toLowerCase().endsWith(".json");
+function isFilterableConfigPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/");
+  const fileName = normalized.split("/").pop()?.toLowerCase() ?? "";
+  if (!fileName) return false;
+  if (
+    fileName === ".env" ||
+    fileName.startsWith(".env.") ||
+    fileName.endsWith(".env")
+  ) {
+    return true;
+  }
+  return (
+    fileName.endsWith(".json") ||
+    fileName.endsWith(".jsonc") ||
+    fileName.endsWith(".json5") ||
+    fileName.endsWith(".toml") ||
+    fileName.endsWith(".yaml") ||
+    fileName.endsWith(".yml")
+  );
 }
 
 function validateNewEntry(
@@ -653,7 +670,7 @@ export function SyncExtraPathsSection() {
           {visiblePaths.map((item) => {
             const rootMeta = SYNC_EXTRA_ROOT_MAP.get(item.root);
             const itemKey = `${item.root}:${item.path}`;
-            const canFilterJson = isJsonFilePath(item.path);
+            const canFilterFields = isFilterableConfigPath(item.path);
             const filterCount = item.jsonFilter?.paths.length ?? 0;
             const filterButtonLabel =
               item.jsonFilter && filterCount > 0
@@ -687,7 +704,7 @@ export function SyncExtraPathsSection() {
                   </code>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
-                  {canFilterJson && (
+                  {canFilterFields && (
                     <Button
                       type="button"
                       variant="outline"

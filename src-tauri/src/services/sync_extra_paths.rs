@@ -11,12 +11,15 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tempfile::{tempdir, Builder, TempDir};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
+use toml_edit::{
+    ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value as TomlValue,
+};
 use zip::write::SimpleFileOptions;
 use zip::DateTime;
 
 use crate::app_config::AppType;
 use crate::error::AppError;
+use crate::jsonc_document::JsoncDocument;
 use crate::live::floor;
 use crate::live::patch::dotenv::DotenvPatch;
 use crate::live::patch::json as patch_json;
@@ -335,13 +338,32 @@ pub struct SyncExtraJsonFieldNode {
     pub children: Vec<SyncExtraJsonFieldNode>,
 }
 
-/// 检视单个 JSON 文件的字段树结果。
+/// 支持字段级同步筛选的结构化配置文件格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncExtraConfigFormat {
+    Json,
+    Jsonc,
+    Toml,
+    Dotenv,
+    Yaml,
+}
+
+impl SyncExtraConfigFormat {
+    pub const fn supports_nested(self) -> bool {
+        matches!(self, Self::Json | Self::Jsonc | Self::Toml)
+    }
+}
+
+/// 检视单个结构化配置文件的字段树结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncExtraJsonInspectResult {
     pub root: SyncExtraRoot,
     pub path: String,
     pub resolved_path: String,
+    pub format: SyncExtraConfigFormat,
+    pub supports_nested: bool,
     pub exists: bool,
     pub has_managed_fields: bool,
     pub truncated: bool,
@@ -509,11 +531,14 @@ enum ManagedConfigKind {
     AgyConfigJson,
     QoderSettingsJson,
     OpenCodeConfigJson,
+    OpenCodeConfigJsonc,
+    OpenClawConfigJson5,
     ZCodeCliConfigJson,
     McpServersJson,
     KimiConfigToml,
     HermesConfigYaml,
     MCodeConfigYaml,
+    OmpModelsYaml,
 }
 
 #[derive(Debug, Clone)]
@@ -561,6 +586,14 @@ fn collect_managed_config_rules() -> Vec<ManagedConfigRule> {
         ManagedConfigRule {
             path: crate::opencode_config::get_opencode_dir().join("opencode.json"),
             kind: ManagedConfigKind::OpenCodeConfigJson,
+        },
+        ManagedConfigRule {
+            path: crate::opencode_config::get_opencode_dir().join("opencode.jsonc"),
+            kind: ManagedConfigKind::OpenCodeConfigJsonc,
+        },
+        ManagedConfigRule {
+            path: crate::openclaw_config::get_openclaw_config_path(),
+            kind: ManagedConfigKind::OpenClawConfigJson5,
         },
         ManagedConfigRule {
             path: crate::zcode_config::get_zcode_cli_config_path(),
@@ -617,6 +650,16 @@ fn collect_managed_config_rules() -> Vec<ManagedConfigRule> {
         rules.push(ManagedConfigRule {
             path,
             kind: ManagedConfigKind::McpServersJson,
+        });
+    }
+    if let Ok(dir) = crate::omp_config::get_omp_agent_dir() {
+        rules.push(ManagedConfigRule {
+            path: dir.join("models.yml"),
+            kind: ManagedConfigKind::OmpModelsYaml,
+        });
+        rules.push(ManagedConfigRule {
+            path: dir.join("models.yaml"),
+            kind: ManagedConfigKind::OmpModelsYaml,
         });
     }
     if let Ok(dir) = crate::pi_config::get_pi_agent_dir() {
@@ -733,8 +776,6 @@ fn collect_managed_file_hints() -> ManagedFileHints {
 
     let mut builtin_config = vec![
         crate::codex_config::get_codex_auth_path(),
-        crate::openclaw_config::get_openclaw_config_path(),
-        crate::opencode_config::get_opencode_dir().join("opencode.jsonc"),
         crate::copilot_config::settings_path(),
         crate::copilot_config::providers_path(),
         crate::zcode_config::get_zcode_provider_config_path(),
@@ -1178,10 +1219,51 @@ pub fn normalize_and_validate_extra_paths(
     Ok(normalized)
 }
 
-fn is_json_relative_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+fn detect_config_format_from_name(path: &str) -> Option<SyncExtraConfigFormat> {
+    let file_name = Path::new(path).file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
+        return Some(SyncExtraConfigFormat::Dotenv);
+    }
+    match Path::new(&lower).extension().and_then(|ext| ext.to_str()) {
+        Some("json") => Some(SyncExtraConfigFormat::Json),
+        Some("jsonc") | Some("json5") => Some(SyncExtraConfigFormat::Jsonc),
+        Some("toml") => Some(SyncExtraConfigFormat::Toml),
+        Some("yaml") | Some("yml") => Some(SyncExtraConfigFormat::Yaml),
+        _ => None,
+    }
+}
+
+fn managed_config_format(kind: ManagedConfigKind) -> SyncExtraConfigFormat {
+    match kind {
+        ManagedConfigKind::ClaudeSettingsJson
+        | ManagedConfigKind::GeminiSettingsJson
+        | ManagedConfigKind::AgyConfigJson
+        | ManagedConfigKind::QoderSettingsJson
+        | ManagedConfigKind::OpenCodeConfigJson
+        | ManagedConfigKind::ZCodeCliConfigJson
+        | ManagedConfigKind::McpServersJson => SyncExtraConfigFormat::Json,
+        ManagedConfigKind::OpenCodeConfigJsonc | ManagedConfigKind::OpenClawConfigJson5 => {
+            SyncExtraConfigFormat::Jsonc
+        }
+        ManagedConfigKind::CodexConfigToml
+        | ManagedConfigKind::GrokConfigToml
+        | ManagedConfigKind::KimiConfigToml => SyncExtraConfigFormat::Toml,
+        ManagedConfigKind::GeminiDotenv => SyncExtraConfigFormat::Dotenv,
+        ManagedConfigKind::HermesConfigYaml
+        | ManagedConfigKind::MCodeConfigYaml
+        | ManagedConfigKind::OmpModelsYaml => SyncExtraConfigFormat::Yaml,
+    }
+}
+
+fn resolve_config_format(
+    path: &Path,
+    managed_kind: Option<ManagedConfigKind>,
+) -> Option<SyncExtraConfigFormat> {
+    if let Some(kind) = managed_kind {
+        return Some(managed_config_format(kind));
+    }
+    path.to_str().and_then(detect_config_format_from_name)
 }
 
 fn normalize_and_validate_json_filter(
@@ -1192,23 +1274,23 @@ fn normalize_and_validate_json_filter(
         return Ok(None);
     };
 
-    if !is_json_relative_path(norm_path) {
+    let Some(format) = detect_config_format_from_name(norm_path) else {
         return Err(localized(
             "sync.extra_paths.json_filter_non_json",
-            format!("只有 .json 文件支持字段筛选: {norm_path}"),
-            format!("Field filtering is only supported for .json files: {norm_path}"),
+            format!("该文件类型不支持字段筛选（支持 JSON / JSONC / JSON5 / TOML / YAML / .env）: {norm_path}"),
+            format!("Field filtering is only supported for JSON / JSONC / JSON5 / TOML / YAML / .env files: {norm_path}"),
         ));
-    }
+    };
 
     if filter.paths.len() > MAX_JSON_FILTER_PATHS {
         return Err(localized(
             "sync.extra_paths.json_filter_too_many",
             format!(
-                "JSON 字段筛选路径数量过多（{}），上限为 {MAX_JSON_FILTER_PATHS} 条",
+                "字段筛选路径数量过多（{}），上限为 {MAX_JSON_FILTER_PATHS} 条",
                 filter.paths.len()
             ),
             format!(
-                "Too many JSON filter paths ({}), maximum is {MAX_JSON_FILTER_PATHS}",
+                "Too many field filter paths ({}), maximum is {MAX_JSON_FILTER_PATHS}",
                 filter.paths.len()
             ),
         ));
@@ -1219,16 +1301,23 @@ fn normalize_and_validate_json_filter(
         if key_path.is_empty() {
             return Err(localized(
                 "sync.extra_paths.json_filter_empty_path",
-                "JSON 字段筛选路径不能为空",
-                "JSON filter field path cannot be empty",
+                "字段筛选路径不能为空",
+                "Field filter path cannot be empty",
+            ));
+        }
+        if !format.supports_nested() && key_path.len() > 1 {
+            return Err(localized(
+                "sync.extra_paths.json_filter_top_level_only",
+                format!("当前文件类型仅支持顶层字段筛选，不支持嵌套路径: {norm_path}"),
+                format!("Nested field paths are not supported for this file format: {norm_path}"),
             ));
         }
         if key_path.len() > MAX_JSON_FILTER_DEPTH {
             return Err(localized(
                 "sync.extra_paths.json_filter_too_deep",
-                format!("JSON 字段筛选路径嵌套层级超过上限（{MAX_JSON_FILTER_DEPTH} 层）"),
+                format!("字段筛选路径嵌套层级超过上限（{MAX_JSON_FILTER_DEPTH} 层）"),
                 format!(
-                    "JSON filter field path exceeds maximum nesting depth ({MAX_JSON_FILTER_DEPTH})"
+                    "Field filter path exceeds maximum nesting depth ({MAX_JSON_FILTER_DEPTH})"
                 ),
             ));
         }
@@ -1236,8 +1325,8 @@ fn normalize_and_validate_json_filter(
             if segment.is_empty() || segment.contains('\0') {
                 return Err(localized(
                     "sync.extra_paths.json_filter_invalid_segment",
-                    "JSON 字段名不能为空或包含空字符",
-                    "JSON field key cannot be empty or contain NUL characters",
+                    "字段名不能为空或包含空字符",
+                    "Field key cannot be empty or contain NUL characters",
                 ));
             }
         }
@@ -1261,8 +1350,8 @@ fn normalize_and_validate_json_filter(
             SyncExtraJsonFilterMode::Exclude => Ok(None),
             SyncExtraJsonFilterMode::Include => Err(localized(
                 "sync.extra_paths.json_filter_empty_include",
-                "仅同步模式至少需要选择一个 JSON 字段",
-                "Include mode requires at least one JSON field path",
+                "仅同步模式至少需要选择一个字段",
+                "Include mode requires at least one field path",
             )),
         };
     }
@@ -1273,7 +1362,7 @@ fn normalize_and_validate_json_filter(
     }))
 }
 
-/// 检视指定根目录下的单个 `.json` 文件，返回脱敏后的字段树供前端勾选筛选。
+/// 检视指定根目录下的单个结构化配置文件，返回脱敏后的字段树供前端勾选筛选。
 pub fn inspect_sync_extra_json_fields(
     root: SyncExtraRoot,
     path: &str,
@@ -1289,13 +1378,13 @@ fn inspect_sync_extra_json_fields_with_rules(
     managed_configs: &[ManagedConfigRule],
 ) -> Result<SyncExtraJsonInspectResult, AppError> {
     let norm_path = normalize_and_validate_relative_path(raw_path)?;
-    if !is_json_relative_path(&norm_path) {
+    let Some(path_format) = detect_config_format_from_name(&norm_path) else {
         return Err(localized(
             "sync.extra_paths.json_filter_non_json",
-            format!("只有 .json 文件支持字段筛选: {norm_path}"),
-            format!("Field filtering is only supported for .json files: {norm_path}"),
+            format!("该文件类型不支持字段筛选（支持 JSON / JSONC / JSON5 / TOML / YAML / .env）: {norm_path}"),
+            format!("Field filtering is only supported for JSON / JSONC / JSON5 / TOML / YAML / .env files: {norm_path}"),
         ));
-    }
+    };
 
     let root_dir = resolve_root(root).map_err(|err| resolve_root_dir_error(root, err))?;
     let target = join_relative_path(&root_dir, &norm_path);
@@ -1303,8 +1392,11 @@ fn inspect_sync_extra_json_fields_with_rules(
 
     let normalized_configs = normalize_managed_config_rules(managed_configs);
     let canonical_target = canonical_or_normalized_path(&target);
-    let managed_kind = find_managed_config_kind(&canonical_target, &normalized_configs)
-        .filter(|kind| is_json_managed_config_kind(*kind));
+    let managed_kind = find_managed_config_kind(&canonical_target, &normalized_configs);
+    let format = managed_kind
+        .map(managed_config_format)
+        .unwrap_or(path_format);
+    let supports_nested = format.supports_nested();
 
     match fs::metadata(&root_dir) {
         Ok(meta) if meta.is_dir() => {}
@@ -1320,6 +1412,8 @@ fn inspect_sync_extra_json_fields_with_rules(
                 root,
                 path: norm_path,
                 resolved_path,
+                format,
+                supports_nested,
                 exists: false,
                 has_managed_fields: managed_kind.is_some(),
                 truncated: false,
@@ -1362,6 +1456,8 @@ fn inspect_sync_extra_json_fields_with_rules(
                 root,
                 path: norm_path,
                 resolved_path,
+                format,
+                supports_nested,
                 exists: false,
                 has_managed_fields: managed_kind.is_some(),
                 truncated: false,
@@ -1385,42 +1481,87 @@ fn inspect_sync_extra_json_fields_with_rules(
         let max_mb = MAX_JSON_INSPECT_BYTES / 1024 / 1024;
         return Err(localized(
             "sync.extra_paths.json_inspect_too_large",
-            format!("JSON 文件过大，超过字段检视上限（{max_mb} MB）"),
-            format!("JSON file is too large to inspect fields (limit {max_mb} MB)"),
+            format!("配置文件过大，超过字段检视上限（{max_mb} MB）"),
+            format!("Config file is too large to inspect fields (limit {max_mb} MB)"),
         ));
     }
 
     let raw = fs::read(&target).map_err(|e| AppError::io(&target, e))?;
-    let (doc, _) = patch_json::parse(&target, Some(&raw))
-        .map_err(|e| json_config_error(&target, managed_kind.is_some(), e))?;
-    if managed_kind == Some(ManagedConfigKind::ClaudeSettingsJson) {
-        validate_claude_env_shape(&target, &doc)?;
-    }
-
-    let root_obj = doc.as_object().ok_or_else(|| {
-        json_config_shape_error(
-            &target,
-            managed_kind.is_some(),
-            "顶层必须是 JSON 对象",
-            "top-level value must be a JSON object",
-        )
-    })?;
-
-    let mut path_buf = Vec::new();
     let mut node_count = 0usize;
     let mut truncated = false;
-    let nodes = build_json_field_nodes(
-        root_obj,
-        managed_kind,
-        &mut path_buf,
-        &mut node_count,
-        &mut truncated,
-    );
+    let nodes = match format {
+        SyncExtraConfigFormat::Json => {
+            let (doc, _) = patch_json::parse(&target, Some(&raw))
+                .map_err(|e| json_config_error(&target, managed_kind.is_some(), e))?;
+            if managed_kind == Some(ManagedConfigKind::ClaudeSettingsJson) {
+                validate_claude_env_shape(&target, &doc)?;
+            }
+            let root_obj = doc.as_object().ok_or_else(|| {
+                json_config_shape_error(
+                    &target,
+                    managed_kind.is_some(),
+                    "顶层必须是 JSON 对象",
+                    "top-level value must be a JSON object",
+                )
+            })?;
+            let mut path_buf = Vec::new();
+            build_json_field_nodes(
+                root_obj,
+                managed_kind,
+                &mut path_buf,
+                &mut node_count,
+                &mut truncated,
+            )
+        }
+        SyncExtraConfigFormat::Jsonc => {
+            if !has_non_whitespace_bytes(Some(&raw)) {
+                Vec::new()
+            } else {
+                let doc = parse_jsonc_bytes(&target, &raw, managed_kind.is_some())?;
+                let root_obj = doc.value().as_object().ok_or_else(|| {
+                    json_config_shape_error(
+                        &target,
+                        managed_kind.is_some(),
+                        "顶层必须是 JSON 对象",
+                        "top-level value must be a JSON object",
+                    )
+                })?;
+                let mut path_buf = Vec::new();
+                build_json_field_nodes(
+                    root_obj,
+                    managed_kind,
+                    &mut path_buf,
+                    &mut node_count,
+                    &mut truncated,
+                )
+            }
+        }
+        SyncExtraConfigFormat::Toml => {
+            let doc = patch_toml::parse(&target, Some(&raw))
+                .map_err(|e| json_config_error(&target, managed_kind.is_some(), e))?;
+            let mut path_buf = Vec::new();
+            build_toml_field_nodes(
+                doc.as_table(),
+                managed_kind,
+                &mut path_buf,
+                &mut node_count,
+                &mut truncated,
+            )
+        }
+        SyncExtraConfigFormat::Dotenv => {
+            build_dotenv_field_nodes(&target, &raw, managed_kind, &mut node_count, &mut truncated)?
+        }
+        SyncExtraConfigFormat::Yaml => {
+            build_yaml_field_nodes(&target, &raw, managed_kind, &mut node_count, &mut truncated)?
+        }
+    };
 
     Ok(SyncExtraJsonInspectResult {
         root,
         path: norm_path,
         resolved_path,
+        format,
+        supports_nested,
         exists: true,
         has_managed_fields: managed_kind.is_some(),
         truncated,
@@ -1450,6 +1591,29 @@ fn is_sensitive_json_key(key: &str) -> bool {
         .any(|fragment| lower.contains(fragment))
 }
 
+fn format_preview_string(s: &str) -> String {
+    if s.is_empty() {
+        return "\"\"".to_string();
+    }
+    let single_line: String = s
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(MAX_JSON_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("\"{prefix}…\"")
+    } else {
+        format!("\"{prefix}\"")
+    }
+}
+
 fn build_json_value_preview(key: &str, value: &Value, managed: bool) -> Option<String> {
     if managed {
         return None;
@@ -1462,29 +1626,238 @@ fn build_json_value_preview(key: &str, value: &Value, managed: bool) -> Option<S
         Value::Null => Some("null".to_string()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Number(n) => Some(n.to_string()),
-        Value::String(s) => {
-            if s.is_empty() {
-                return Some("\"\"".to_string());
+        Value::String(s) => Some(format_preview_string(s)),
+    }
+}
+
+fn build_toml_value_preview(key: &str, item: &Item, managed: bool) -> Option<String> {
+    if managed {
+        return None;
+    }
+    match item {
+        Item::Table(_) | Item::ArrayOfTables(_) | Item::None => None,
+        Item::Value(TomlValue::InlineTable(_)) | Item::Value(TomlValue::Array(_)) => None,
+        Item::Value(val) => {
+            if is_sensitive_json_key(key) {
+                return Some("••••••".to_string());
             }
-            let single_line: String = s
-                .chars()
-                .map(|c| {
-                    if c == '\n' || c == '\r' || c == '\t' {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let mut chars = single_line.chars();
-            let prefix: String = chars.by_ref().take(MAX_JSON_PREVIEW_CHARS).collect();
-            if chars.next().is_some() {
-                Some(format!("\"{prefix}…\""))
-            } else {
-                Some(format!("\"{prefix}\""))
+            match val {
+                TomlValue::String(s) => Some(format_preview_string(s.value())),
+                TomlValue::Integer(i) => Some(i.value().to_string()),
+                TomlValue::Float(f) => Some(f.value().to_string()),
+                TomlValue::Boolean(b) => Some(b.value().to_string()),
+                TomlValue::Datetime(d) => Some(format_preview_string(&d.value().to_string())),
+                TomlValue::InlineTable(_) | TomlValue::Array(_) => None,
             }
         }
     }
+}
+
+fn build_toml_field_nodes(
+    table: &dyn TableLike,
+    managed_kind: Option<ManagedConfigKind>,
+    path_buf: &mut Vec<String>,
+    node_count: &mut usize,
+    truncated: &mut bool,
+) -> Vec<SyncExtraJsonFieldNode> {
+    let mut nodes = Vec::new();
+    for (key, item) in table.iter() {
+        if item.is_none() {
+            continue;
+        }
+        if *node_count >= MAX_JSON_INSPECT_NODES {
+            *truncated = true;
+            break;
+        }
+        *node_count += 1;
+
+        path_buf.push(key.to_string());
+        let managed = is_managed_toml_path(managed_kind, path_buf);
+        let (value_kind, item_count, children) = match item {
+            Item::Table(sub) => {
+                let children = if managed {
+                    Vec::new()
+                } else if path_buf.len() >= MAX_JSON_FILTER_DEPTH {
+                    if !sub.is_empty() {
+                        *truncated = true;
+                    }
+                    Vec::new()
+                } else {
+                    build_toml_field_nodes(sub, managed_kind, path_buf, node_count, truncated)
+                };
+                (SyncExtraJsonValueKind::Object, Some(sub.len()), children)
+            }
+            Item::Value(TomlValue::InlineTable(sub)) => {
+                let children = if managed {
+                    Vec::new()
+                } else if path_buf.len() >= MAX_JSON_FILTER_DEPTH {
+                    if !sub.is_empty() {
+                        *truncated = true;
+                    }
+                    Vec::new()
+                } else {
+                    build_toml_field_nodes(sub, managed_kind, path_buf, node_count, truncated)
+                };
+                (SyncExtraJsonValueKind::Object, Some(sub.len()), children)
+            }
+            Item::ArrayOfTables(arr) => {
+                (SyncExtraJsonValueKind::Array, Some(arr.len()), Vec::new())
+            }
+            Item::Value(TomlValue::Array(arr)) => {
+                (SyncExtraJsonValueKind::Array, Some(arr.len()), Vec::new())
+            }
+            Item::Value(TomlValue::String(_)) | Item::Value(TomlValue::Datetime(_)) => {
+                (SyncExtraJsonValueKind::String, None, Vec::new())
+            }
+            Item::Value(TomlValue::Integer(_)) | Item::Value(TomlValue::Float(_)) => {
+                (SyncExtraJsonValueKind::Number, None, Vec::new())
+            }
+            Item::Value(TomlValue::Boolean(_)) => {
+                (SyncExtraJsonValueKind::Boolean, None, Vec::new())
+            }
+            Item::None => unreachable!(),
+        };
+
+        let preview = build_toml_value_preview(key, item, managed);
+        nodes.push(SyncExtraJsonFieldNode {
+            key: key.to_string(),
+            path: path_buf.clone(),
+            value_kind,
+            item_count,
+            preview,
+            managed,
+            children,
+        });
+        path_buf.pop();
+    }
+    nodes
+}
+
+fn build_dotenv_field_nodes(
+    path: &Path,
+    raw: &[u8],
+    managed_kind: Option<ManagedConfigKind>,
+    node_count: &mut usize,
+    truncated: &mut bool,
+) -> Result<Vec<SyncExtraJsonFieldNode>, AppError> {
+    let text =
+        std::str::from_utf8(raw).map_err(|e| json_config_error(path, managed_kind.is_some(), e))?;
+    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    let mut order: Vec<String> = Vec::new();
+    let mut values: HashMap<String, String> = HashMap::new();
+    for line in split_dotenv_lines(without_bom) {
+        if let Some((key, value)) = parse_dotenv_key_and_value(&line) {
+            if !values.contains_key(key) {
+                order.push(key.to_string());
+            }
+            values.insert(key.to_string(), value.to_string());
+        }
+    }
+
+    let mut nodes = Vec::new();
+    for key in order {
+        if *node_count >= MAX_JSON_INSPECT_NODES {
+            *truncated = true;
+            break;
+        }
+        *node_count += 1;
+
+        let managed = is_managed_dotenv_key(managed_kind, &key);
+        let preview = if managed {
+            None
+        } else if is_sensitive_json_key(&key) {
+            Some("••••••".to_string())
+        } else {
+            let raw_val = values.get(&key).map(String::as_str).unwrap_or("");
+            Some(format_preview_string(unquote_dotenv_preview(raw_val)))
+        };
+
+        nodes.push(SyncExtraJsonFieldNode {
+            key: key.clone(),
+            path: vec![key],
+            value_kind: SyncExtraJsonValueKind::String,
+            item_count: None,
+            preview,
+            managed,
+            children: Vec::new(),
+        });
+    }
+    Ok(nodes)
+}
+
+fn build_yaml_value_preview(key: &str, value: &serde_yaml::Value, managed: bool) -> Option<String> {
+    if managed {
+        return None;
+    }
+    if is_sensitive_json_key(key)
+        && !matches!(
+            value,
+            serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_)
+        )
+    {
+        return Some("••••••".to_string());
+    }
+    match value {
+        serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_) => None,
+        serde_yaml::Value::Null => Some("null".to_string()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::String(s) => Some(format_preview_string(s)),
+        serde_yaml::Value::Tagged(tagged) => build_yaml_value_preview(key, &tagged.value, managed),
+    }
+}
+
+fn build_yaml_field_nodes(
+    path: &Path,
+    raw: &[u8],
+    managed_kind: Option<ManagedConfigKind>,
+    node_count: &mut usize,
+    truncated: &mut bool,
+) -> Result<Vec<SyncExtraJsonFieldNode>, AppError> {
+    let raw_text =
+        std::str::from_utf8(raw).map_err(|e| json_config_error(path, managed_kind.is_some(), e))?;
+    let normalized = raw_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_text)
+        .replace("\r\n", "\n");
+    let mapping = parse_yaml_top_mapping_with_flag(path, &normalized, managed_kind.is_some())?;
+    let (sections, _) = scan_yaml_top_sections(&normalized);
+    ensure_all_yaml_top_keys_locatable(path, &mapping, &sections, managed_kind.is_some())?;
+
+    let mut nodes = Vec::new();
+    for (key_val, value) in &mapping {
+        let Some(key) = key_val.as_str() else {
+            continue;
+        };
+        if *node_count >= MAX_JSON_INSPECT_NODES {
+            *truncated = true;
+            break;
+        }
+        *node_count += 1;
+
+        let managed = is_managed_yaml_key(managed_kind, key);
+        let (value_kind, item_count) = match value {
+            serde_yaml::Value::Mapping(m) => (SyncExtraJsonValueKind::Object, Some(m.len())),
+            serde_yaml::Value::Sequence(s) => (SyncExtraJsonValueKind::Array, Some(s.len())),
+            serde_yaml::Value::String(_) => (SyncExtraJsonValueKind::String, None),
+            serde_yaml::Value::Number(_) => (SyncExtraJsonValueKind::Number, None),
+            serde_yaml::Value::Bool(_) => (SyncExtraJsonValueKind::Boolean, None),
+            serde_yaml::Value::Null => (SyncExtraJsonValueKind::Null, None),
+            serde_yaml::Value::Tagged(_) => (SyncExtraJsonValueKind::String, None),
+        };
+        let preview = build_yaml_value_preview(key, value, managed);
+        nodes.push(SyncExtraJsonFieldNode {
+            key: key.to_string(),
+            path: vec![key.to_string()],
+            value_kind,
+            item_count,
+            preview,
+            managed,
+            children: Vec::new(),
+        });
+    }
+    Ok(nodes)
 }
 
 fn build_json_field_nodes(
@@ -2980,12 +3353,9 @@ fn managed_config_shape_error(path: &Path, zh: &str, en: &str) -> AppError {
 fn json_filter_directory_error(path: &Path) -> AppError {
     localized(
         "sync.extra_paths.json_filter_on_directory",
+        format!("字段筛选仅适用于文件，不能用于目录: {}", path.display()),
         format!(
-            "JSON 字段筛选仅适用于文件，不能用于目录: {}",
-            path.display()
-        ),
-        format!(
-            "JSON field filtering applies only to files, not directories: {}",
+            "Field filtering applies only to files, not directories: {}",
             path.display()
         ),
     )
@@ -2997,9 +3367,9 @@ fn json_config_error(path: &Path, is_managed: bool, detail: impl std::fmt::Displ
     } else {
         localized(
             "sync.extra_paths.json_filter_invalid",
-            format!("无法处理 JSON 筛选文件 {}: {detail}", path.display()),
+            format!("无法处理筛选配置文件 {}: {detail}", path.display()),
             format!(
-                "Failed to process JSON filtered file {}: {detail}",
+                "Failed to process filtered config file {}: {detail}",
                 path.display()
             ),
         )
@@ -3012,26 +3382,13 @@ fn json_config_shape_error(path: &Path, is_managed: bool, zh: &str, en: &str) ->
     } else {
         localized(
             "sync.extra_paths.json_filter_invalid",
-            format!("无法处理 JSON 筛选文件 {}: {zh}", path.display()),
+            format!("无法处理筛选配置文件 {}: {zh}", path.display()),
             format!(
-                "Failed to process JSON filtered file {}: {en}",
+                "Failed to process filtered config file {}: {en}",
                 path.display()
             ),
         )
     }
-}
-
-fn is_json_managed_config_kind(kind: ManagedConfigKind) -> bool {
-    matches!(
-        kind,
-        ManagedConfigKind::ClaudeSettingsJson
-            | ManagedConfigKind::GeminiSettingsJson
-            | ManagedConfigKind::AgyConfigJson
-            | ManagedConfigKind::QoderSettingsJson
-            | ManagedConfigKind::OpenCodeConfigJson
-            | ManagedConfigKind::ZCodeCliConfigJson
-            | ManagedConfigKind::McpServersJson
-    )
 }
 
 fn strip_file_bytes(
@@ -3040,21 +3397,30 @@ fn strip_file_bytes(
     path: &Path,
     raw: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    match managed_kind {
-        Some(kind) if is_json_managed_config_kind(kind) => {
-            strip_json_config_bytes(Some(kind), json_filter, path, raw)
+    let format = resolve_config_format(path, managed_kind).ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            managed_kind.is_some(),
+            "该文件类型不支持字段筛选",
+            "field filtering is not supported for this file format",
+        )
+    })?;
+    match format {
+        SyncExtraConfigFormat::Json => {
+            strip_json_config_bytes(managed_kind, json_filter, path, raw)
         }
-        Some(
-            kind @ (ManagedConfigKind::CodexConfigToml
-            | ManagedConfigKind::GrokConfigToml
-            | ManagedConfigKind::KimiConfigToml),
-        ) => strip_toml_config_bytes(kind, path, raw),
-        Some(ManagedConfigKind::GeminiDotenv) => strip_gemini_dotenv(path, raw),
-        Some(kind @ (ManagedConfigKind::HermesConfigYaml | ManagedConfigKind::MCodeConfigYaml)) => {
-            strip_yaml_config_bytes(kind, path, raw)
+        SyncExtraConfigFormat::Jsonc => {
+            strip_jsonc_config_bytes(managed_kind, json_filter, path, raw)
         }
-        Some(_) => unreachable!("all ManagedConfigKind variants are handled"),
-        None => strip_json_config_bytes(None, json_filter, path, raw),
+        SyncExtraConfigFormat::Toml => {
+            strip_toml_config_bytes(managed_kind, json_filter, path, raw)
+        }
+        SyncExtraConfigFormat::Dotenv => {
+            strip_dotenv_config_bytes(managed_kind, json_filter, path, raw)
+        }
+        SyncExtraConfigFormat::Yaml => {
+            strip_yaml_config_bytes(managed_kind, json_filter, path, raw)
+        }
     }
 }
 
@@ -3074,23 +3440,30 @@ fn merge_file_bytes(
     local_bytes: Option<&[u8]>,
     remote_bytes: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    match managed_kind {
-        Some(kind) if is_json_managed_config_kind(kind) => {
-            merge_json_config_bytes(Some(kind), json_filter, path, local_bytes, remote_bytes)
+    let format = resolve_config_format(path, managed_kind).ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            managed_kind.is_some(),
+            "该文件类型不支持字段筛选",
+            "field filtering is not supported for this file format",
+        )
+    })?;
+    match format {
+        SyncExtraConfigFormat::Json => {
+            merge_json_config_bytes(managed_kind, json_filter, path, local_bytes, remote_bytes)
         }
-        Some(
-            kind @ (ManagedConfigKind::CodexConfigToml
-            | ManagedConfigKind::GrokConfigToml
-            | ManagedConfigKind::KimiConfigToml),
-        ) => merge_toml_config_bytes(kind, path, local_bytes, remote_bytes),
-        Some(ManagedConfigKind::GeminiDotenv) => {
-            merge_gemini_dotenv(path, local_bytes, remote_bytes)
+        SyncExtraConfigFormat::Jsonc => {
+            merge_jsonc_config_bytes(managed_kind, json_filter, path, local_bytes, remote_bytes)
         }
-        Some(kind @ (ManagedConfigKind::HermesConfigYaml | ManagedConfigKind::MCodeConfigYaml)) => {
-            merge_yaml_config_bytes(kind, path, local_bytes, remote_bytes)
+        SyncExtraConfigFormat::Toml => {
+            merge_toml_config_bytes(managed_kind, json_filter, path, local_bytes, remote_bytes)
         }
-        Some(_) => unreachable!("all ManagedConfigKind variants are handled"),
-        None => merge_json_config_bytes(None, json_filter, path, local_bytes, remote_bytes),
+        SyncExtraConfigFormat::Dotenv => {
+            merge_dotenv_config_bytes(managed_kind, json_filter, path, local_bytes, remote_bytes)
+        }
+        SyncExtraConfigFormat::Yaml => {
+            merge_yaml_config_bytes(managed_kind, json_filter, path, local_bytes, remote_bytes)
+        }
     }
 }
 
@@ -3175,8 +3548,11 @@ fn is_managed_json_path(kind: Option<ManagedConfigKind>, path: &[String]) -> boo
             matches!(first.as_str(), "mcpServers" | "providers")
                 || json_path_starts_with(path, &["model", "name"])
         }
-        Some(ManagedConfigKind::OpenCodeConfigJson) => {
+        Some(ManagedConfigKind::OpenCodeConfigJson | ManagedConfigKind::OpenCodeConfigJsonc) => {
             matches!(first.as_str(), "mcp" | "provider" | "model")
+        }
+        Some(ManagedConfigKind::OpenClawConfigJson5) => {
+            json_path_starts_with(path, &["models", "providers"])
         }
         Some(ManagedConfigKind::ZCodeCliConfigJson) => {
             json_path_starts_with(path, &["mcp", "servers"])
@@ -3194,6 +3570,9 @@ fn has_managed_json_descendant(kind: Option<ManagedConfigKind>, path: &[String])
             .any(|managed| json_path_is_strict_prefix_of(path, managed)),
         Some(ManagedConfigKind::QoderSettingsJson) => {
             json_path_is_strict_prefix_of(path, &["model", "name"])
+        }
+        Some(ManagedConfigKind::OpenClawConfigJson5) => {
+            json_path_is_strict_prefix_of(path, &["models", "providers"])
         }
         Some(ManagedConfigKind::ZCodeCliConfigJson) => {
             json_path_is_strict_prefix_of(path, &["mcp", "servers"])
@@ -3221,13 +3600,14 @@ enum JsonSyncScope {
     Mixed,
 }
 
-/// 统一计算某 JSON 路径的同步归属：受控托管字段优先级始终高于用户筛选规则。
-fn classify_json_scope(
-    kind: Option<ManagedConfigKind>,
+/// 统一计算某结构化配置路径的同步归属：受控托管字段优先级始终高于用户筛选规则。
+fn classify_structured_scope(
+    is_managed: bool,
+    has_managed_descendant: bool,
     filter: Option<&SyncExtraJsonFilter>,
     path: &[String],
 ) -> JsonSyncScope {
-    if is_managed_json_path(kind, path) {
+    if is_managed {
         return JsonSyncScope::KeepLocal;
     }
 
@@ -3263,10 +3643,62 @@ fn classify_json_scope(
         JsonSyncScope::KeepLocal => JsonSyncScope::KeepLocal,
         JsonSyncScope::Mixed => JsonSyncScope::Mixed,
         JsonSyncScope::SyncAll => {
-            if has_managed_json_descendant(kind, path) {
+            if has_managed_descendant {
                 JsonSyncScope::Mixed
             } else {
                 JsonSyncScope::SyncAll
+            }
+        }
+    }
+}
+
+fn classify_json_scope(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &[String],
+) -> JsonSyncScope {
+    classify_structured_scope(
+        is_managed_json_path(kind, path),
+        has_managed_json_descendant(kind, path),
+        filter,
+        path,
+    )
+}
+
+fn classify_top_level_scope(
+    is_managed: bool,
+    filter: Option<&SyncExtraJsonFilter>,
+    key: &str,
+) -> JsonSyncScope {
+    if is_managed {
+        return JsonSyncScope::KeepLocal;
+    }
+    match filter {
+        None => JsonSyncScope::SyncAll,
+        Some(SyncExtraJsonFilter {
+            mode: SyncExtraJsonFilterMode::Exclude,
+            paths,
+        }) => {
+            if paths
+                .iter()
+                .any(|rule| rule.len() == 1 && rule[0].as_str() == key)
+            {
+                JsonSyncScope::KeepLocal
+            } else {
+                JsonSyncScope::SyncAll
+            }
+        }
+        Some(SyncExtraJsonFilter {
+            mode: SyncExtraJsonFilterMode::Include,
+            paths,
+        }) => {
+            if paths
+                .iter()
+                .any(|rule| rule.len() == 1 && rule[0].as_str() == key)
+            {
+                JsonSyncScope::SyncAll
+            } else {
+                JsonSyncScope::KeepLocal
             }
         }
     }
@@ -3644,15 +4076,184 @@ fn merge_json_config_bytes(
     )
 }
 
-fn parse_dotenv_key(raw: &str) -> Option<&str> {
+fn parse_jsonc_bytes(path: &Path, raw: &[u8], is_managed: bool) -> Result<JsoncDocument, AppError> {
+    let text = std::str::from_utf8(raw).map_err(|e| json_config_error(path, is_managed, e))?;
+    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+    JsoncDocument::parse(without_bom).map_err(|e| json_config_error(path, is_managed, e))
+}
+
+fn strip_jsonc_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    raw: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    if !has_non_whitespace_bytes(Some(raw)) {
+        return Ok(b"{}\n".to_vec());
+    }
+    let mut doc = parse_jsonc_bytes(path, raw, kind.is_some())?;
+    let mut desired = doc.value().clone();
+    let root = desired.as_object_mut().ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            kind.is_some(),
+            "顶层必须是 JSON 对象",
+            "top-level value must be a JSON object",
+        )
+    })?;
+
+    let mut path_buf = Vec::new();
+    strip_json_map(kind, filter, root, &mut path_buf);
+
+    doc.apply(&desired)
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let source = doc
+        .validated_source()
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let mut normalized = source.replace("\r\n", "\n");
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    Ok(normalized.into_bytes())
+}
+
+fn merge_jsonc_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let raw_local_text = match local_bytes {
+        Some(bytes) => {
+            std::str::from_utf8(bytes).map_err(|e| json_config_error(path, kind.is_some(), e))?
+        }
+        None => "",
+    };
+    let (local_bom, local_no_bom) = match raw_local_text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw_local_text),
+    };
+    let local_crlf = local_no_bom.contains("\r\n");
+    let has_local = has_non_whitespace_bytes(local_bytes);
+    let has_remote = has_non_whitespace_bytes(Some(remote_bytes));
+
+    let wrap_bom = |mut content: String, force_crlf: bool| -> Vec<u8> {
+        if force_crlf {
+            content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        let mut out = if local_bom {
+            "\u{feff}".as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        out.extend_from_slice(content.as_bytes());
+        out
+    };
+
+    if !has_local && !has_remote {
+        return Ok(wrap_bom("{}\n".to_string(), local_crlf));
+    }
+
+    if has_local {
+        let mut local_doc = JsoncDocument::parse(local_no_bom)
+            .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+        let remote_val = if has_remote {
+            parse_jsonc_bytes(path, remote_bytes, kind.is_some())?
+                .value()
+                .clone()
+        } else {
+            Value::Object(Map::new())
+        };
+        let remote_root = remote_val.as_object().ok_or_else(|| {
+            json_config_shape_error(
+                path,
+                kind.is_some(),
+                "顶层必须是 JSON 对象",
+                "top-level value must be a JSON object",
+            )
+        })?;
+        let mut desired = local_doc.value().clone();
+        let desired_root = desired.as_object_mut().ok_or_else(|| {
+            json_config_shape_error(
+                path,
+                kind.is_some(),
+                "顶层必须是 JSON 对象",
+                "top-level value must be a JSON object",
+            )
+        })?;
+
+        let mut path_buf = Vec::new();
+        merge_json_map(path, kind, filter, desired_root, remote_root, &mut path_buf)?;
+        local_doc
+            .apply(&desired)
+            .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+        let merged = local_doc
+            .validated_source()
+            .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+        Ok(wrap_bom(merged, false))
+    } else {
+        let mut remote_doc = parse_jsonc_bytes(path, remote_bytes, kind.is_some())?;
+        let remote_val = remote_doc.value().clone();
+        let remote_root = remote_val.as_object().ok_or_else(|| {
+            json_config_shape_error(
+                path,
+                kind.is_some(),
+                "顶层必须是 JSON 对象",
+                "top-level value must be a JSON object",
+            )
+        })?;
+        let mut desired = Value::Object(Map::new());
+        let desired_root = desired.as_object_mut().expect("object");
+        let mut path_buf = Vec::new();
+        merge_json_map(path, kind, filter, desired_root, remote_root, &mut path_buf)?;
+        remote_doc
+            .apply(&desired)
+            .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+        let mut merged = remote_doc
+            .validated_source()
+            .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+        if !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        Ok(wrap_bom(merged, local_crlf))
+    }
+}
+
+fn parse_dotenv_key_and_value(raw: &str) -> Option<(&str, &str)> {
     let line = raw.trim_start();
     if line.starts_with('#') {
         return None;
     }
-    let line = line.strip_prefix("export ").unwrap_or(line);
-    let (key, _) = line.split_once('=')?;
+    let line = line
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with([' ', '\t']))
+        .map(str::trim_start)
+        .unwrap_or(line);
+    let (key, val) = line.split_once('=')?;
     let key = key.trim();
-    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(key)
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some((key, val))
+}
+
+fn parse_dotenv_key(raw: &str) -> Option<&str> {
+    parse_dotenv_key_and_value(raw).map(|(key, _)| key)
+}
+
+fn unquote_dotenv_preview(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn is_managed_dotenv_key(kind: Option<ManagedConfigKind>, key: &str) -> bool {
+    kind == Some(ManagedConfigKind::GeminiDotenv) && floor::gemini_floor_env(key)
 }
 
 fn split_dotenv_lines(text: &str) -> Vec<String> {
@@ -3678,6 +4279,45 @@ fn strip_gemini_dotenv(path: &Path, raw: &[u8]) -> Result<Vec<u8>, AppError> {
         .map_err(|e| managed_config_error(path, e))?;
     let text = String::from_utf8(stripped).map_err(|e| managed_config_error(path, e))?;
     Ok(text.replace("\r\n", "\n").into_bytes())
+}
+
+fn strip_dotenv_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    raw: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    if filter.is_none() && kind == Some(ManagedConfigKind::GeminiDotenv) {
+        return strip_gemini_dotenv(path, raw);
+    }
+    let text = std::str::from_utf8(raw).map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+
+    let mut kept = Vec::new();
+    for line in split_dotenv_lines(without_bom) {
+        match parse_dotenv_key(&line) {
+            Some(key) => {
+                if classify_top_level_scope(is_managed_dotenv_key(kind, key), filter, key)
+                    == JsonSyncScope::SyncAll
+                {
+                    kept.push(line);
+                }
+            }
+            None => {
+                if !is_include {
+                    kept.push(line);
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
+        Ok(Vec::new())
+    } else {
+        let mut out = kept.join("\n");
+        out.push('\n');
+        Ok(out.into_bytes())
+    }
 }
 
 fn merge_gemini_dotenv(
@@ -3718,6 +4358,124 @@ fn merge_gemini_dotenv(
 
     let mut merged_lines = split_dotenv_lines(remote_text);
     merged_lines.extend(local_managed_lines);
+
+    if merged_lines.is_empty() {
+        return Ok(if local_bom {
+            "\u{feff}".as_bytes().to_vec()
+        } else {
+            Vec::new()
+        });
+    }
+    let separator = if crlf { "\r\n" } else { "\n" };
+    let mut out = if local_bom {
+        String::from("\u{feff}")
+    } else {
+        String::new()
+    };
+    out.push_str(&merged_lines.join(separator));
+    if trailing_newline {
+        out.push_str(separator);
+    }
+    Ok(out.into_bytes())
+}
+
+fn merge_dotenv_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    if filter.is_none() && kind == Some(ManagedConfigKind::GeminiDotenv) {
+        return merge_gemini_dotenv(path, local_bytes, remote_bytes);
+    }
+
+    let raw_local_text = match local_bytes {
+        Some(bytes) => {
+            std::str::from_utf8(bytes).map_err(|e| json_config_error(path, kind.is_some(), e))?
+        }
+        None => "",
+    };
+    let (local_bom, local_text) = match raw_local_text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw_local_text),
+    };
+    let crlf = local_text.contains("\r\n");
+    let trailing_newline =
+        local_bytes.is_none() || local_text.is_empty() || local_text.ends_with('\n');
+    let has_local = has_non_whitespace_bytes(local_bytes);
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+
+    let raw_remote_text = std::str::from_utf8(remote_bytes)
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let remote_no_bom = raw_remote_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_remote_text);
+    let remote_lines = split_dotenv_lines(remote_no_bom);
+
+    let merged_lines = if !has_local {
+        let mut lines = Vec::new();
+        for line in remote_lines {
+            match parse_dotenv_key(&line) {
+                Some(key) => {
+                    if classify_top_level_scope(is_managed_dotenv_key(kind, key), filter, key)
+                        == JsonSyncScope::SyncAll
+                    {
+                        lines.push(line);
+                    }
+                }
+                None => {
+                    if !is_include {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        lines
+    } else {
+        let mut remote_order: Vec<String> = Vec::new();
+        let mut remote_sync_map: HashMap<String, String> = HashMap::new();
+        for line in remote_lines {
+            if let Some(key) = parse_dotenv_key(&line) {
+                if classify_top_level_scope(is_managed_dotenv_key(kind, key), filter, key)
+                    == JsonSyncScope::SyncAll
+                {
+                    if !remote_sync_map.contains_key(key) {
+                        remote_order.push(key.to_string());
+                    }
+                    remote_sync_map.insert(key.to_string(), line);
+                }
+            }
+        }
+
+        let mut consumed: HashSet<String> = HashSet::new();
+        let mut lines = Vec::new();
+        for line in split_dotenv_lines(local_text) {
+            match parse_dotenv_key(&line) {
+                None => lines.push(line),
+                Some(key) => {
+                    match classify_top_level_scope(is_managed_dotenv_key(kind, key), filter, key) {
+                        JsonSyncScope::KeepLocal => lines.push(line),
+                        JsonSyncScope::SyncAll | JsonSyncScope::Mixed => {
+                            if let Some(remote_line) = remote_sync_map.get(key) {
+                                if consumed.insert(key.to_string()) {
+                                    lines.push(remote_line.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in remote_order {
+            if !consumed.contains(&key) {
+                if let Some(remote_line) = remote_sync_map.get(&key) {
+                    lines.push(remote_line.clone());
+                }
+            }
+        }
+        lines
+    };
 
     if merged_lines.is_empty() {
         return Ok(if local_bom {
@@ -3781,6 +4539,27 @@ fn copy_toml_item_without_positions(item: &Item) -> Item {
         }
         Item::None => Item::None,
     }
+}
+
+fn toml_table_to_inline_table(table: &Table) -> Option<InlineTable> {
+    let mut inline = InlineTable::new();
+    for (key, item) in table.iter() {
+        match item {
+            Item::Value(val) => {
+                let mut cloned = val.clone();
+                cloned.decor_mut().clear();
+                inline.insert(key, cloned);
+            }
+            Item::Table(sub) => {
+                let nested = toml_table_to_inline_table(sub)?;
+                inline.insert(key, TomlValue::InlineTable(nested));
+            }
+            Item::ArrayOfTables(_) => return None,
+            Item::None => {}
+        }
+    }
+    inline.fmt();
+    Some(inline)
 }
 
 fn extract_toml_nested_path(root: &Table, segments: &[&str]) -> Option<Item> {
@@ -3874,6 +4653,41 @@ fn toml_managed_nested(kind: ManagedConfigKind) -> &'static [&'static [&'static 
     }
 }
 
+fn is_managed_toml_path(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
+    let Some(kind) = kind else {
+        return false;
+    };
+    let Some(first) = path.first() else {
+        return false;
+    };
+    is_toml_managed_top(kind, first)
+        || toml_managed_nested(kind)
+            .iter()
+            .any(|managed| json_path_starts_with(path, managed))
+}
+
+fn has_managed_toml_descendant(kind: Option<ManagedConfigKind>, path: &[String]) -> bool {
+    let Some(kind) = kind else {
+        return false;
+    };
+    toml_managed_nested(kind)
+        .iter()
+        .any(|managed| json_path_is_strict_prefix_of(path, managed))
+}
+
+fn classify_toml_scope(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &[String],
+) -> JsonSyncScope {
+    classify_structured_scope(
+        is_managed_toml_path(kind, path),
+        has_managed_toml_descendant(kind, path),
+        filter,
+        path,
+    )
+}
+
 fn strip_toml_doc(kind: ManagedConfigKind, doc: &mut DocumentMut) {
     let top_keys: Vec<String> = doc
         .as_table()
@@ -3889,18 +4703,345 @@ fn strip_toml_doc(kind: ManagedConfigKind, doc: &mut DocumentMut) {
     }
 }
 
+fn strip_toml_table(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    table: &mut dyn TableLike,
+    path_buf: &mut Vec<String>,
+) {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+
+    for key in keys {
+        path_buf.push(key.clone());
+        match classify_toml_scope(kind, filter, path_buf) {
+            JsonSyncScope::SyncAll => {}
+            JsonSyncScope::KeepLocal => {
+                table.remove(&key);
+            }
+            JsonSyncScope::Mixed => {
+                let remove_key = match table.get_mut(&key) {
+                    Some(item) => match item.as_table_like_mut() {
+                        Some(child) => {
+                            let was_empty = child.is_empty();
+                            strip_toml_table(kind, filter, child, path_buf);
+                            child.is_empty() && (!was_empty || is_include)
+                        }
+                        None => is_include || has_managed_toml_descendant(kind, path_buf),
+                    },
+                    None => false,
+                };
+                if remove_key {
+                    table.remove(&key);
+                }
+            }
+        }
+        path_buf.pop();
+    }
+}
+
+fn build_stripped_remote_toml_item(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    remote_item: &Item,
+    path_buf: &mut Vec<String>,
+) -> Option<Item> {
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+    let was_empty = remote_item
+        .as_table_like()
+        .is_some_and(|table| table.is_empty());
+    let mut cloned = copy_toml_item_without_positions(remote_item);
+    let child = cloned.as_table_like_mut()?;
+    strip_toml_table(kind, filter, child, path_buf);
+    if child.is_empty() && (!was_empty || is_include) {
+        None
+    } else {
+        Some(cloned)
+    }
+}
+
+fn toml_table_has_keep_local_content(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    table: &dyn TableLike,
+    path_buf: &mut Vec<String>,
+) -> bool {
+    for (key, item) in table.iter() {
+        if item.is_none() {
+            continue;
+        }
+        path_buf.push(key.to_string());
+        let has_local = match classify_toml_scope(kind, filter, path_buf) {
+            JsonSyncScope::KeepLocal => true,
+            JsonSyncScope::SyncAll => false,
+            JsonSyncScope::Mixed => match item.as_table_like() {
+                Some(child) => toml_table_has_keep_local_content(kind, filter, child, path_buf),
+                None => filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include),
+            },
+        };
+        path_buf.pop();
+        if has_local {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_toml_table(
+    file_path: &Path,
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    local_table: &mut Table,
+    remote_table: &dyn TableLike,
+    path_buf: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let is_include = filter.is_some_and(|f| f.mode == SyncExtraJsonFilterMode::Include);
+    let local_keys: Vec<String> = local_table.iter().map(|(k, _)| k.to_string()).collect();
+    let original_local_keys: HashSet<String> = local_keys.iter().cloned().collect();
+
+    for key in local_keys {
+        path_buf.push(key.clone());
+        match classify_toml_scope(kind, filter, path_buf) {
+            JsonSyncScope::KeepLocal => {}
+            JsonSyncScope::SyncAll => match remote_table.get(&key) {
+                Some(remote_item) if !remote_item.is_none() => {
+                    local_table.insert(&key, copy_toml_item_without_positions(remote_item));
+                }
+                _ => {
+                    local_table.remove(&key);
+                }
+            },
+            JsonSyncScope::Mixed => {
+                enum MixedTomlAction {
+                    Keep,
+                    Remove,
+                    Replace(Item),
+                }
+
+                let remote_item = remote_table.get(&key).filter(|item| !item.is_none());
+                let local_is_inline = matches!(
+                    local_table.get(&key),
+                    Some(Item::Value(TomlValue::InlineTable(_)))
+                );
+                let local_is_table = local_table
+                    .get(&key)
+                    .and_then(Item::as_table_like)
+                    .is_some();
+
+                let action = match (local_is_table, remote_item) {
+                    (true, Some(r_item)) if r_item.as_table_like().is_some() => {
+                        let r_child = r_item.as_table_like().expect("table");
+                        if local_is_inline {
+                            let inline = match local_table.get(&key) {
+                                Some(Item::Value(TomlValue::InlineTable(t))) => t.clone(),
+                                _ => unreachable!(),
+                            };
+                            let was_empty = inline.is_empty();
+                            let mut tmp_table = inline.into_table();
+                            merge_toml_table(
+                                file_path,
+                                kind,
+                                filter,
+                                &mut tmp_table,
+                                r_child,
+                                path_buf,
+                            )?;
+                            if tmp_table.is_empty() && !was_empty && !r_child.is_empty() {
+                                MixedTomlAction::Remove
+                            } else if let Some(re_inline) = toml_table_to_inline_table(&tmp_table) {
+                                MixedTomlAction::Replace(Item::Value(TomlValue::InlineTable(
+                                    re_inline,
+                                )))
+                            } else {
+                                MixedTomlAction::Replace(Item::Table(tmp_table))
+                            }
+                        } else {
+                            let l_child = match local_table.get_mut(&key) {
+                                Some(Item::Table(t)) => t,
+                                _ => unreachable!(),
+                            };
+                            let was_empty = l_child.is_empty();
+                            merge_toml_table(file_path, kind, filter, l_child, r_child, path_buf)?;
+                            if l_child.is_empty() && !was_empty && !r_child.is_empty() {
+                                MixedTomlAction::Remove
+                            } else {
+                                MixedTomlAction::Keep
+                            }
+                        }
+                    }
+                    (true, None) => {
+                        let empty_remote = Table::new();
+                        if local_is_inline {
+                            let inline = match local_table.get(&key) {
+                                Some(Item::Value(TomlValue::InlineTable(t))) => t.clone(),
+                                _ => unreachable!(),
+                            };
+                            let mut tmp_table = inline.into_table();
+                            merge_toml_table(
+                                file_path,
+                                kind,
+                                filter,
+                                &mut tmp_table,
+                                &empty_remote,
+                                path_buf,
+                            )?;
+                            if tmp_table.is_empty() {
+                                MixedTomlAction::Remove
+                            } else if let Some(re_inline) = toml_table_to_inline_table(&tmp_table) {
+                                MixedTomlAction::Replace(Item::Value(TomlValue::InlineTable(
+                                    re_inline,
+                                )))
+                            } else {
+                                MixedTomlAction::Replace(Item::Table(tmp_table))
+                            }
+                        } else {
+                            let l_child = match local_table.get_mut(&key) {
+                                Some(Item::Table(t)) => t,
+                                _ => unreachable!(),
+                            };
+                            merge_toml_table(
+                                file_path,
+                                kind,
+                                filter,
+                                l_child,
+                                &empty_remote,
+                                path_buf,
+                            )?;
+                            if l_child.is_empty() {
+                                MixedTomlAction::Remove
+                            } else {
+                                MixedTomlAction::Keep
+                            }
+                        }
+                    }
+                    (true, Some(r_non_table)) => {
+                        let l_child = local_table
+                            .get(&key)
+                            .and_then(Item::as_table_like)
+                            .expect("table");
+                        if toml_table_has_keep_local_content(kind, filter, l_child, path_buf) {
+                            let joined = path_buf.join(".");
+                            return Err(json_config_shape_error(
+                                file_path,
+                                kind.is_some(),
+                                &format!(
+                                    "远端字段 {joined} 不是 TOML 表，无法与本地保留的嵌套字段合并"
+                                ),
+                                &format!(
+                                    "remote field {joined} is not a TOML table and cannot be merged with kept local nested fields"
+                                ),
+                            ));
+                        } else if is_include {
+                            MixedTomlAction::Remove
+                        } else {
+                            MixedTomlAction::Replace(copy_toml_item_without_positions(r_non_table))
+                        }
+                    }
+                    (false, Some(r_item)) if r_item.as_table_like().is_some() => {
+                        let stripped =
+                            build_stripped_remote_toml_item(kind, filter, r_item, path_buf);
+                        if is_include {
+                            if stripped.is_some() {
+                                let joined = path_buf.join(".");
+                                return Err(json_config_shape_error(
+                                    file_path,
+                                    kind.is_some(),
+                                    &format!(
+                                        "本地字段 {joined} 不是 TOML 表，无法合并选中的嵌套字段"
+                                    ),
+                                    &format!(
+                                        "local field {joined} is not a TOML table and cannot merge included nested fields"
+                                    ),
+                                ));
+                            }
+                            MixedTomlAction::Keep
+                        } else {
+                            match stripped {
+                                Some(item) => MixedTomlAction::Replace(item),
+                                None => MixedTomlAction::Remove,
+                            }
+                        }
+                    }
+                    (false, None) => {
+                        if is_include {
+                            MixedTomlAction::Keep
+                        } else {
+                            MixedTomlAction::Remove
+                        }
+                    }
+                    (false, Some(r_non_table)) => {
+                        if is_include {
+                            MixedTomlAction::Keep
+                        } else {
+                            MixedTomlAction::Replace(copy_toml_item_without_positions(r_non_table))
+                        }
+                    }
+                };
+
+                match action {
+                    MixedTomlAction::Keep => {}
+                    MixedTomlAction::Remove => {
+                        local_table.remove(&key);
+                    }
+                    MixedTomlAction::Replace(item) => {
+                        local_table.insert(&key, item);
+                    }
+                }
+            }
+        }
+        path_buf.pop();
+    }
+
+    for (key, remote_item) in remote_table.iter() {
+        if remote_item.is_none() || original_local_keys.contains(key) {
+            continue;
+        }
+        path_buf.push(key.to_string());
+        match classify_toml_scope(kind, filter, path_buf) {
+            JsonSyncScope::KeepLocal => {}
+            JsonSyncScope::SyncAll => {
+                local_table.insert(key, copy_toml_item_without_positions(remote_item));
+            }
+            JsonSyncScope::Mixed => {
+                if remote_item.as_table_like().is_some() {
+                    if let Some(item) =
+                        build_stripped_remote_toml_item(kind, filter, remote_item, path_buf)
+                    {
+                        local_table.insert(key, item);
+                    }
+                } else if !is_include && !has_managed_toml_descendant(kind, path_buf) {
+                    local_table.insert(key, copy_toml_item_without_positions(remote_item));
+                }
+            }
+        }
+        path_buf.pop();
+    }
+
+    Ok(())
+}
+
 fn strip_toml_config_bytes(
-    kind: ManagedConfigKind,
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
     path: &Path,
     raw: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    let mut doc = patch_toml::parse(path, Some(raw)).map_err(|e| managed_config_error(path, e))?;
-    strip_toml_doc(kind, &mut doc);
+    let mut doc = patch_toml::parse(path, Some(raw))
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    if filter.is_none() {
+        if let Some(managed_kind) = kind {
+            strip_toml_doc(managed_kind, &mut doc);
+        }
+    } else {
+        let mut path_buf = Vec::new();
+        strip_toml_table(kind, filter, doc.as_table_mut(), &mut path_buf);
+    }
     Ok(normalize_toml_line_endings(doc.to_string(), false))
 }
 
 fn merge_toml_config_bytes(
-    kind: ManagedConfigKind,
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
     path: &Path,
     local_bytes: Option<&[u8]>,
     remote_bytes: &[u8],
@@ -3908,62 +5049,114 @@ fn merge_toml_config_bytes(
     let local_crlf = local_bytes
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .is_some_and(|text| text.contains("\r\n"));
-    let local_doc =
-        patch_toml::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
-    let mut merged =
-        patch_toml::parse(path, Some(remote_bytes)).map_err(|e| managed_config_error(path, e))?;
 
-    let mut preserved_top: Vec<(String, Item)> = Vec::new();
-    for (key, item) in local_doc.as_table().iter() {
-        if is_toml_managed_top(kind, key) {
-            let copied = copy_toml_item_without_positions(item);
-            if !copied.is_none() {
-                preserved_top.push((key.to_string(), copied));
+    if filter.is_none() {
+        let Some(managed_kind) = kind else {
+            return Ok(normalize_toml_line_endings(
+                String::from_utf8_lossy(remote_bytes).into_owned(),
+                local_crlf,
+            ));
+        };
+        let local_doc =
+            patch_toml::parse(path, local_bytes).map_err(|e| managed_config_error(path, e))?;
+        let mut merged = patch_toml::parse(path, Some(remote_bytes))
+            .map_err(|e| managed_config_error(path, e))?;
+
+        let mut preserved_top: Vec<(String, Item)> = Vec::new();
+        for (key, item) in local_doc.as_table().iter() {
+            if is_toml_managed_top(managed_kind, key) {
+                let copied = copy_toml_item_without_positions(item);
+                if !copied.is_none() {
+                    preserved_top.push((key.to_string(), copied));
+                }
             }
         }
-    }
-    let mut preserved_nested: Vec<(&[&str], Item)> = Vec::new();
-    for segments in toml_managed_nested(kind) {
-        if let Some(item) = extract_toml_nested_path(local_doc.as_table(), segments) {
-            preserved_nested.push((segments, item));
+        let mut preserved_nested: Vec<(&[&str], Item)> = Vec::new();
+        for segments in toml_managed_nested(managed_kind) {
+            if let Some(item) = extract_toml_nested_path(local_doc.as_table(), segments) {
+                preserved_nested.push((segments, item));
+            }
         }
+
+        strip_toml_doc(managed_kind, &mut merged);
+
+        for (segments, item) in preserved_nested {
+            set_toml_nested_path(path, merged.as_table_mut(), segments, item)?;
+        }
+        for (key, item) in preserved_top {
+            merged.as_table_mut().insert(&key, item);
+        }
+
+        return Ok(normalize_toml_line_endings(merged.to_string(), local_crlf));
     }
 
-    strip_toml_doc(kind, &mut merged);
-
-    for (segments, item) in preserved_nested {
-        set_toml_nested_path(path, merged.as_table_mut(), segments, item)?;
+    if !has_non_whitespace_bytes(local_bytes) {
+        let mut remote_doc = patch_toml::parse(path, Some(remote_bytes))
+            .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+        let mut path_buf = Vec::new();
+        strip_toml_table(kind, filter, remote_doc.as_table_mut(), &mut path_buf);
+        return Ok(normalize_toml_line_endings(
+            remote_doc.to_string(),
+            local_crlf,
+        ));
     }
-    for (key, item) in preserved_top {
-        merged.as_table_mut().insert(&key, item);
-    }
 
-    Ok(normalize_toml_line_endings(merged.to_string(), local_crlf))
+    let mut local_doc = patch_toml::parse(path, local_bytes)
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let remote_doc = patch_toml::parse(path, Some(remote_bytes))
+        .map_err(|e| json_config_error(path, kind.is_some(), e))?;
+    let mut path_buf = Vec::new();
+    merge_toml_table(
+        path,
+        kind,
+        filter,
+        local_doc.as_table_mut(),
+        remote_doc.as_table(),
+        &mut path_buf,
+    )?;
+    Ok(normalize_toml_line_endings(
+        local_doc.to_string(),
+        local_crlf,
+    ))
 }
 
 fn yaml_managed_top_keys(kind: ManagedConfigKind) -> &'static [&'static str] {
     match kind {
         ManagedConfigKind::HermesConfigYaml => &["mcp_servers", "custom_providers", "model"],
         ManagedConfigKind::MCodeConfigYaml => &["custom_provider"],
+        ManagedConfigKind::OmpModelsYaml => &["providers"],
         _ => &[],
     }
 }
 
-fn parse_yaml_top_mapping(path: &Path, text: &str) -> Result<serde_yaml::Mapping, AppError> {
+fn is_managed_yaml_key(kind: Option<ManagedConfigKind>, key: &str) -> bool {
+    kind.is_some_and(|managed| yaml_managed_top_keys(managed).contains(&key))
+}
+
+fn parse_yaml_top_mapping_with_flag(
+    path: &Path,
+    text: &str,
+    is_managed: bool,
+) -> Result<serde_yaml::Mapping, AppError> {
     if text.trim().is_empty() {
         return Ok(serde_yaml::Mapping::new());
     }
     let value: serde_yaml::Value =
-        serde_yaml::from_str(text).map_err(|e| managed_config_error(path, e))?;
+        serde_yaml::from_str(text).map_err(|e| json_config_error(path, is_managed, e))?;
     match value {
         serde_yaml::Value::Null => Ok(serde_yaml::Mapping::new()),
         serde_yaml::Value::Mapping(map) => Ok(map),
-        _ => Err(managed_config_shape_error(
+        _ => Err(json_config_shape_error(
             path,
+            is_managed,
             "顶层必须是 YAML 映射",
             "top-level value must be a YAML mapping",
         )),
     }
+}
+
+fn parse_yaml_top_mapping(path: &Path, text: &str) -> Result<serde_yaml::Mapping, AppError> {
+    parse_yaml_top_mapping_with_flag(path, text, true)
 }
 
 fn parse_yaml_top_level_key(line: &str) -> Option<&str> {
@@ -4074,15 +5267,42 @@ fn ensure_yaml_managed_keys_locatable(
     Ok(())
 }
 
+fn ensure_all_yaml_top_keys_locatable(
+    path: &Path,
+    mapping: &serde_yaml::Mapping,
+    sections: &[YamlTopSection<'_>],
+    is_managed: bool,
+) -> Result<(), AppError> {
+    for key_val in mapping.keys() {
+        let Some(key) = key_val.as_str() else {
+            return Err(json_config_shape_error(
+                path,
+                is_managed,
+                "YAML 顶层键必须为标准块级字符串键名",
+                "YAML top-level keys must be standard block-style string keys",
+            ));
+        };
+        if !sections.iter().any(|section| section.key == key) {
+            return Err(json_config_shape_error(
+                path,
+                is_managed,
+                &format!("字段 {key} 未使用标准块级顶层 YAML 语法，暂不支持字段筛选"),
+                &format!("field {key} does not use standard block-style top-level YAML syntax"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn strip_yaml_sections_from_text(
     text: &str,
     sections: &[YamlTopSection<'_>],
-    managed_keys: &[&str],
+    should_strip: impl Fn(&str) -> bool,
 ) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for section in sections {
-        if managed_keys.contains(&section.key) {
+        if should_strip(section.key) {
             if section.start > cursor {
                 out.push_str(&text[cursor..section.start]);
             }
@@ -4096,29 +5316,60 @@ fn strip_yaml_sections_from_text(
 }
 
 fn strip_yaml_config_bytes(
-    kind: ManagedConfigKind,
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
     path: &Path,
     raw: &[u8],
 ) -> Result<Vec<u8>, AppError> {
-    let raw_text = std::str::from_utf8(raw).map_err(|e| managed_config_error(path, e))?;
+    let is_managed = kind.is_some();
+    let raw_text = std::str::from_utf8(raw).map_err(|e| json_config_error(path, is_managed, e))?;
     let normalized = raw_text
         .strip_prefix('\u{feff}')
         .unwrap_or(raw_text)
         .replace("\r\n", "\n");
-    let managed_keys = yaml_managed_top_keys(kind);
-    let mapping = parse_yaml_top_mapping(path, &normalized)?;
+    let mapping = parse_yaml_top_mapping_with_flag(path, &normalized, is_managed)?;
     let (sections, _) = scan_yaml_top_sections(&normalized);
-    ensure_yaml_managed_keys_locatable(path, &mapping, &sections, managed_keys)?;
 
-    let stripped = strip_yaml_sections_from_text(&normalized, &sections, managed_keys);
-    let reparsed = parse_yaml_top_mapping(path, &stripped)?;
-    for key in managed_keys {
-        if reparsed.contains_key(serde_yaml::Value::from(*key)) {
-            return Err(managed_config_shape_error(
-                path,
-                &format!("剥离后仍残留托管字段 {key}，拒绝上传"),
-                &format!("managed field {key} remained after stripping"),
-            ));
+    if filter.is_none() {
+        let managed_keys = kind.map(yaml_managed_top_keys).unwrap_or(&[]);
+        ensure_yaml_managed_keys_locatable(path, &mapping, &sections, managed_keys)?;
+        let stripped =
+            strip_yaml_sections_from_text(&normalized, &sections, |k| managed_keys.contains(&k));
+        let reparsed = parse_yaml_top_mapping(path, &stripped)?;
+        for key in managed_keys {
+            if reparsed.contains_key(serde_yaml::Value::from(*key)) {
+                return Err(managed_config_shape_error(
+                    path,
+                    &format!("剥离后仍残留托管字段 {key}，拒绝上传"),
+                    &format!("managed field {key} remained after stripping"),
+                ));
+            }
+        }
+        return Ok(if stripped.trim().is_empty() {
+            Vec::new()
+        } else {
+            stripped.into_bytes()
+        });
+    }
+
+    ensure_all_yaml_top_keys_locatable(path, &mapping, &sections, is_managed)?;
+    let stripped = strip_yaml_sections_from_text(&normalized, &sections, |k| {
+        classify_top_level_scope(is_managed_yaml_key(kind, k), filter, k)
+            == JsonSyncScope::KeepLocal
+    });
+    let reparsed = parse_yaml_top_mapping_with_flag(path, &stripped, is_managed)?;
+    for key_val in reparsed.keys() {
+        if let Some(key) = key_val.as_str() {
+            if classify_top_level_scope(is_managed_yaml_key(kind, key), filter, key)
+                == JsonSyncScope::KeepLocal
+            {
+                return Err(json_config_shape_error(
+                    path,
+                    is_managed,
+                    &format!("剥离后仍残留本地保留字段 {key}，拒绝上传"),
+                    &format!("kept-local field {key} remained after stripping"),
+                ));
+            }
         }
     }
 
@@ -4129,98 +5380,24 @@ fn strip_yaml_config_bytes(
     }
 }
 
-fn merge_yaml_config_bytes(
-    kind: ManagedConfigKind,
-    path: &Path,
-    local_bytes: Option<&[u8]>,
-    remote_bytes: &[u8],
-) -> Result<Vec<u8>, AppError> {
-    let managed_keys = yaml_managed_top_keys(kind);
-
-    let raw_local = match local_bytes {
-        Some(bytes) => std::str::from_utf8(bytes).map_err(|e| managed_config_error(path, e))?,
-        None => "",
-    };
-    let (local_bom, local_no_bom) = match raw_local.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, raw_local),
-    };
-    let local_crlf = local_no_bom.contains("\r\n");
-    let local_trailing_newline =
-        local_bytes.is_none() || local_no_bom.is_empty() || local_no_bom.ends_with('\n');
-    let local_norm = local_no_bom.replace("\r\n", "\n");
-
-    let local_mapping = parse_yaml_top_mapping(path, &local_norm)?;
-    let (local_sections, _) = scan_yaml_top_sections(&local_norm);
-    ensure_yaml_managed_keys_locatable(path, &local_mapping, &local_sections, managed_keys)?;
-
-    let preserved_blocks: Vec<&str> = local_sections
-        .iter()
-        .filter(|section| managed_keys.contains(&section.key))
-        .map(|section| &local_norm[section.start..section.end])
-        .collect();
-
-    let raw_remote =
-        std::str::from_utf8(remote_bytes).map_err(|e| managed_config_error(path, e))?;
-    let remote_norm = raw_remote
-        .strip_prefix('\u{feff}')
-        .unwrap_or(raw_remote)
-        .replace("\r\n", "\n");
-    let remote_mapping = parse_yaml_top_mapping(path, &remote_norm)?;
-    let (remote_sections, _) = scan_yaml_top_sections(&remote_norm);
-    ensure_yaml_managed_keys_locatable(path, &remote_mapping, &remote_sections, managed_keys)?;
-
-    let stripped_remote =
-        strip_yaml_sections_from_text(&remote_norm, &remote_sections, managed_keys);
-    let reparsed_remote = parse_yaml_top_mapping(path, &stripped_remote)?;
-    for key in managed_keys {
-        if reparsed_remote.contains_key(serde_yaml::Value::from(*key)) {
-            return Err(managed_config_shape_error(
-                path,
-                &format!("远端 YAML 剥离后仍残留托管字段 {key}，拒绝合并"),
-                &format!("remote YAML still contained managed field {key} after stripping"),
-            ));
-        }
-    }
-
-    let (_, stripped_doc_end) = scan_yaml_top_sections(&stripped_remote);
-    let (head, tail) = match stripped_doc_end {
-        Some(pos) => (&stripped_remote[..pos], &stripped_remote[pos..]),
-        None => (stripped_remote.as_str(), ""),
-    };
-
-    let mut merged = String::with_capacity(stripped_remote.len() + local_norm.len());
-    if !head.trim().is_empty() {
-        merged.push_str(head);
-    }
-    for block in &preserved_blocks {
-        if !merged.is_empty() && !merged.ends_with('\n') {
-            merged.push('\n');
-        }
-        merged.push_str(block);
-    }
-    if !tail.is_empty() {
-        if !merged.is_empty() && !merged.ends_with('\n') {
-            merged.push('\n');
-        }
-        merged.push_str(tail);
-    }
-
-    parse_yaml_top_mapping(path, &merged)?;
-
-    if merged.is_empty() {
-        return Ok(if local_bom {
+fn finalize_yaml_bytes(
+    mut merged: String,
+    local_bom: bool,
+    local_crlf: bool,
+    local_trailing_newline: bool,
+) -> Vec<u8> {
+    if merged.trim().is_empty() {
+        return if local_bom {
             "\u{feff}".as_bytes().to_vec()
         } else {
             Vec::new()
-        });
+        };
     }
     if local_trailing_newline && !merged.ends_with('\n') {
         merged.push('\n');
     } else if !local_trailing_newline && merged.ends_with('\n') {
         merged.pop();
     }
-
     let final_text = if local_crlf {
         merged.replace('\n', "\r\n")
     } else {
@@ -4232,7 +5409,197 @@ fn merge_yaml_config_bytes(
         Vec::new()
     };
     out.extend_from_slice(final_text.as_bytes());
-    Ok(out)
+    out
+}
+
+fn merge_yaml_config_bytes(
+    kind: Option<ManagedConfigKind>,
+    filter: Option<&SyncExtraJsonFilter>,
+    path: &Path,
+    local_bytes: Option<&[u8]>,
+    remote_bytes: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    let is_managed = kind.is_some();
+
+    let raw_local = match local_bytes {
+        Some(bytes) => {
+            std::str::from_utf8(bytes).map_err(|e| json_config_error(path, is_managed, e))?
+        }
+        None => "",
+    };
+    let (local_bom, local_no_bom) = match raw_local.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw_local),
+    };
+    let local_crlf = local_no_bom.contains("\r\n");
+    let local_trailing_newline =
+        local_bytes.is_none() || local_no_bom.is_empty() || local_no_bom.ends_with('\n');
+    let local_norm = local_no_bom.replace("\r\n", "\n");
+
+    if filter.is_none() {
+        let managed_keys = kind.map(yaml_managed_top_keys).unwrap_or(&[]);
+        let local_mapping = parse_yaml_top_mapping(path, &local_norm)?;
+        let (local_sections, _) = scan_yaml_top_sections(&local_norm);
+        ensure_yaml_managed_keys_locatable(path, &local_mapping, &local_sections, managed_keys)?;
+
+        let preserved_blocks: Vec<&str> = local_sections
+            .iter()
+            .filter(|section| managed_keys.contains(&section.key))
+            .map(|section| &local_norm[section.start..section.end])
+            .collect();
+
+        let raw_remote =
+            std::str::from_utf8(remote_bytes).map_err(|e| managed_config_error(path, e))?;
+        let remote_norm = raw_remote
+            .strip_prefix('\u{feff}')
+            .unwrap_or(raw_remote)
+            .replace("\r\n", "\n");
+        let remote_mapping = parse_yaml_top_mapping(path, &remote_norm)?;
+        let (remote_sections, _) = scan_yaml_top_sections(&remote_norm);
+        ensure_yaml_managed_keys_locatable(path, &remote_mapping, &remote_sections, managed_keys)?;
+
+        let stripped_remote = strip_yaml_sections_from_text(&remote_norm, &remote_sections, |k| {
+            managed_keys.contains(&k)
+        });
+        let reparsed_remote = parse_yaml_top_mapping(path, &stripped_remote)?;
+        for key in managed_keys {
+            if reparsed_remote.contains_key(serde_yaml::Value::from(*key)) {
+                return Err(managed_config_shape_error(
+                    path,
+                    &format!("远端 YAML 剥离后仍残留托管字段 {key}，拒绝合并"),
+                    &format!("remote YAML still contained managed field {key} after stripping"),
+                ));
+            }
+        }
+
+        let (_, stripped_doc_end) = scan_yaml_top_sections(&stripped_remote);
+        let (head, tail) = match stripped_doc_end {
+            Some(pos) => (&stripped_remote[..pos], &stripped_remote[pos..]),
+            None => (stripped_remote.as_str(), ""),
+        };
+
+        let mut merged = String::with_capacity(stripped_remote.len() + local_norm.len());
+        if !head.trim().is_empty() {
+            merged.push_str(head);
+        }
+        for block in &preserved_blocks {
+            if !merged.is_empty() && !merged.ends_with('\n') {
+                merged.push('\n');
+            }
+            merged.push_str(block);
+        }
+        if !tail.is_empty() {
+            if !merged.is_empty() && !merged.ends_with('\n') {
+                merged.push('\n');
+            }
+            merged.push_str(tail);
+        }
+
+        parse_yaml_top_mapping(path, &merged)?;
+        return Ok(finalize_yaml_bytes(
+            merged,
+            local_bom,
+            local_crlf,
+            local_trailing_newline,
+        ));
+    }
+
+    if !has_non_whitespace_bytes(local_bytes) {
+        let stripped_remote_bytes = strip_yaml_config_bytes(kind, filter, path, remote_bytes)?;
+        let stripped_remote = String::from_utf8(stripped_remote_bytes)
+            .map_err(|e| json_config_error(path, is_managed, e))?;
+        return Ok(finalize_yaml_bytes(
+            stripped_remote,
+            local_bom,
+            local_crlf,
+            local_trailing_newline,
+        ));
+    }
+
+    let local_mapping = parse_yaml_top_mapping_with_flag(path, &local_norm, is_managed)?;
+    let (local_sections, local_doc_end) = scan_yaml_top_sections(&local_norm);
+    ensure_all_yaml_top_keys_locatable(path, &local_mapping, &local_sections, is_managed)?;
+
+    let raw_remote =
+        std::str::from_utf8(remote_bytes).map_err(|e| json_config_error(path, is_managed, e))?;
+    let remote_norm = raw_remote
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_remote)
+        .replace("\r\n", "\n");
+    let remote_mapping = parse_yaml_top_mapping_with_flag(path, &remote_norm, is_managed)?;
+    let (remote_sections, _) = scan_yaml_top_sections(&remote_norm);
+    ensure_all_yaml_top_keys_locatable(path, &remote_mapping, &remote_sections, is_managed)?;
+
+    let mut remote_order: Vec<&str> = Vec::new();
+    let mut remote_sync_blocks: HashMap<&str, &str> = HashMap::new();
+    for section in &remote_sections {
+        if classify_top_level_scope(is_managed_yaml_key(kind, section.key), filter, section.key)
+            == JsonSyncScope::SyncAll
+        {
+            if !remote_sync_blocks.contains_key(section.key) {
+                remote_order.push(section.key);
+            }
+            remote_sync_blocks.insert(section.key, &remote_norm[section.start..section.end]);
+        }
+    }
+
+    let body_end = local_doc_end.unwrap_or(local_norm.len());
+    let tail = &local_norm[body_end..];
+
+    let mut consumed: HashSet<&str> = HashSet::new();
+    let mut merged = String::with_capacity(local_norm.len() + remote_norm.len());
+    let mut cursor = 0usize;
+
+    for section in &local_sections {
+        if section.start >= body_end {
+            break;
+        }
+        match classify_top_level_scope(is_managed_yaml_key(kind, section.key), filter, section.key)
+        {
+            JsonSyncScope::KeepLocal => {}
+            JsonSyncScope::SyncAll | JsonSyncScope::Mixed => {
+                if section.start > cursor {
+                    merged.push_str(&local_norm[cursor..section.start]);
+                }
+                if let Some(remote_block) = remote_sync_blocks.get(section.key) {
+                    if consumed.insert(section.key) {
+                        if !merged.is_empty() && !merged.ends_with('\n') {
+                            merged.push('\n');
+                        }
+                        merged.push_str(remote_block);
+                    }
+                }
+                cursor = section.end;
+            }
+        }
+    }
+    if cursor < body_end {
+        merged.push_str(&local_norm[cursor..body_end]);
+    }
+    for key in remote_order {
+        if !consumed.contains(key) {
+            if let Some(remote_block) = remote_sync_blocks.get(key) {
+                if !merged.is_empty() && !merged.ends_with('\n') {
+                    merged.push('\n');
+                }
+                merged.push_str(remote_block);
+            }
+        }
+    }
+    if !tail.is_empty() {
+        if !merged.is_empty() && !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        merged.push_str(tail);
+    }
+
+    parse_yaml_top_mapping_with_flag(path, &merged, is_managed)?;
+    Ok(finalize_yaml_bytes(
+        merged,
+        local_bom,
+        local_crlf,
+        local_trailing_newline,
+    ))
 }
 
 // ─── 路径与文件辅助函数 ───────────────────────────────────────
@@ -5853,8 +7220,21 @@ mod tests {
         );
         assert_eq!(
             hints.classify(&opencode_jsonc),
-            Some(SyncExtraBrowseManagedHint::BuiltinConfig)
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
         );
+        let openclaw_json =
+            canonical_or_normalized_path(&crate::openclaw_config::get_openclaw_config_path());
+        assert_eq!(
+            hints.classify(&openclaw_json),
+            Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+        );
+        if let Ok(omp_dir) = crate::omp_config::get_omp_agent_dir() {
+            let omp_models = canonical_or_normalized_path(&omp_dir.join("models.yml"));
+            assert_eq!(
+                hints.classify(&omp_models),
+                Some(SyncExtraBrowseManagedHint::UserFieldsOnly)
+            );
+        }
         let kimi_toml = canonical_or_normalized_path(&crate::kimi_config::config_path());
         assert_eq!(
             hints.classify(&kimi_toml),
@@ -6636,13 +8016,60 @@ api_key = "PROXY_MANAGED"
         )])
         .is_err());
 
-        // 3. 非 .json 文件不允许配置字段筛选
+        // 3. 不支持的文件扩展名不允许配置字段筛选；TOML/JSONC/JSON5/YAML/.env 允许筛选，但 YAML/.env 拒绝嵌套路径
         assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
             SyncExtraRoot::Codex,
-            "config.toml",
+            "notes.md",
             true,
             SyncExtraJsonFilterMode::Exclude,
             &[&["model"]],
+        )])
+        .is_err());
+        assert!(normalize_and_validate_extra_paths(vec![
+            entry_with_filter(
+                SyncExtraRoot::Codex,
+                "config.toml",
+                true,
+                SyncExtraJsonFilterMode::Exclude,
+                &[&["projects", "/workspace/local"]],
+            ),
+            entry_with_filter(
+                SyncExtraRoot::Opencode,
+                "opencode.jsonc",
+                true,
+                SyncExtraJsonFilterMode::Exclude,
+                &[&["ui", "theme"]],
+            ),
+            entry_with_filter(
+                SyncExtraRoot::Gemini,
+                ".env",
+                true,
+                SyncExtraJsonFilterMode::Exclude,
+                &[&["LOCAL_ONLY"]],
+            ),
+            entry_with_filter(
+                SyncExtraRoot::Hermes,
+                "config.yaml",
+                true,
+                SyncExtraJsonFilterMode::Include,
+                &[&["agent"]],
+            ),
+        ])
+        .is_ok());
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::Gemini,
+            ".env",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["a", "b"]],
+        )])
+        .is_err());
+        assert!(normalize_and_validate_extra_paths(vec![entry_with_filter(
+            SyncExtraRoot::Hermes,
+            "config.yaml",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["agent", "max_turns"]],
         )])
         .is_err());
 
@@ -7459,7 +8886,7 @@ api_key = "PROXY_MANAGED"
         assert!(!agy_res.nodes[1].managed);
         assert_eq!(agy_res.nodes[1].children.len(), 1);
 
-        // 不存在的文件返回 exists = false，非 .json / 顶层数组报错
+        // 不存在的文件返回 exists = false，不支持的扩展名 / 顶层数组报错
         let missing = inspect_sync_extra_json_fields_with_rules(
             SyncExtraRoot::AgyCli,
             "missing.json",
@@ -7468,11 +8895,13 @@ api_key = "PROXY_MANAGED"
         )
         .unwrap();
         assert!(!missing.exists);
+        assert_eq!(missing.format, SyncExtraConfigFormat::Json);
+        assert!(missing.supports_nested);
         assert!(missing.nodes.is_empty());
 
         assert!(inspect_sync_extra_json_fields_with_rules(
             SyncExtraRoot::Codex,
-            "config.toml",
+            "README.md",
             |_| Ok(claude_dir.clone()),
             &[],
         )
@@ -8112,22 +9541,853 @@ api_key = "PROXY_MANAGED"
         // 非块级流式 YAML 或带引号顶层托管键应硬报错，不静默放行或改坏本地文件
         let flow_path = src_hermes.join("config.yaml");
         assert!(strip_yaml_config_bytes(
-            ManagedConfigKind::HermesConfigYaml,
+            Some(ManagedConfigKind::HermesConfigYaml),
+            None,
             &flow_path,
             b"{mcp_servers: {a: 1}, agent: {max_turns: 10}}\n",
         )
         .is_err());
         assert!(strip_yaml_config_bytes(
-            ManagedConfigKind::HermesConfigYaml,
+            Some(ManagedConfigKind::HermesConfigYaml),
+            None,
             &flow_path,
             b"\"mcp_servers\":\n  a:\n    command: npx\n",
         )
         .is_err());
         assert!(strip_yaml_config_bytes(
-            ManagedConfigKind::HermesConfigYaml,
+            Some(ManagedConfigKind::HermesConfigYaml),
+            None,
             &flow_path,
             b"- not-a-mapping\n",
         )
         .is_err());
+    }
+
+    #[test]
+    fn jsonc_and_json5_managed_and_filtered_sync_preserves_comments() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_opencode = src_tmp.path().join("opencode");
+        let dst_opencode = dst_tmp.path().join("opencode");
+        let src_openclaw = src_tmp.path().join(".openclaw");
+        let dst_openclaw = dst_tmp.path().join(".openclaw");
+        for dir in [&src_opencode, &dst_opencode, &src_openclaw, &dst_openclaw] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let src_jsonc = src_opencode.join("opencode.jsonc");
+        let dst_jsonc = dst_opencode.join("opencode.jsonc");
+        fs::write(
+            &src_jsonc,
+            r#"{
+  // OpenCode remote settings
+  "mcp": { "remote_srv": { "type": "local" } },
+  "provider": { "p1": { "apiKey": "sk-remote" } },
+  "model": "p1/m1",
+  "theme": "tokyo",
+  "ui": {
+    // Keep comment on nested field
+    "fontSize": 15,
+    "localWindow": "remote-only",
+  },
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_jsonc,
+            r#"{
+  // Local comment must stay
+  "mcp": { "local_srv": { "type": "remote" } },
+  "provider": { "local": { "apiKey": "sk-local" } },
+  "model": "local/m0",
+  "theme": "light",
+  "ui": {
+    "fontSize": 12,
+    "localWindow": "dst-window",
+  },
+}
+"#,
+        )
+        .unwrap();
+
+        let src_claw = src_openclaw.join("openclaw.json");
+        let dst_claw = dst_openclaw.join("openclaw.json");
+        fs::write(
+            &src_claw,
+            r#"{
+  // OpenClaw JSON5 config
+  models: {
+    mode: 'merge',
+    providers: {
+      remote: { apiKey: 'sk-remote' },
+    },
+  },
+  agents: {
+    defaults: {
+      model: 'remote-model',
+      localOnly: 'from-remote',
+    },
+  },
+  tools: {
+    profile: 'coding',
+  },
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_claw,
+            r#"{
+  // Keep local OpenClaw header
+  models: {
+    mode: 'replace',
+    providers: {
+      local: { apiKey: 'sk-local' },
+    },
+  },
+  agents: {
+    defaults: {
+      model: 'local-model',
+      localOnly: 'keep-local',
+    },
+  },
+  tools: {
+    profile: 'minimal',
+  },
+}
+"#,
+        )
+        .unwrap();
+
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_jsonc.clone(),
+                kind: ManagedConfigKind::OpenCodeConfigJsonc,
+            },
+            ManagedConfigRule {
+                path: src_claw.clone(),
+                kind: ManagedConfigKind::OpenClawConfigJson5,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_jsonc.clone(),
+                kind: ManagedConfigKind::OpenCodeConfigJsonc,
+            },
+            ManagedConfigRule {
+                path: dst_claw.clone(),
+                kind: ManagedConfigKind::OpenClawConfigJson5,
+            },
+        ];
+
+        // 检视字段树：识别 Jsonc 格式、嵌套支持及托管字段锁定
+        let inspected_jsonc = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Opencode,
+            "opencode.jsonc",
+            |_| Ok(src_opencode.clone()),
+            &src_rules,
+        )
+        .unwrap();
+        assert_eq!(inspected_jsonc.format, SyncExtraConfigFormat::Jsonc);
+        assert!(inspected_jsonc.supports_nested);
+        assert!(inspected_jsonc.has_managed_fields);
+        assert!(
+            inspected_jsonc
+                .nodes
+                .iter()
+                .find(|n| n.key == "mcp")
+                .unwrap()
+                .managed
+        );
+        assert!(
+            !inspected_jsonc
+                .nodes
+                .iter()
+                .find(|n| n.key == "ui")
+                .unwrap()
+                .managed
+        );
+
+        let inspected_claw = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Openclaw,
+            "openclaw.json",
+            |_| Ok(src_openclaw.clone()),
+            &src_rules,
+        )
+        .unwrap();
+        assert_eq!(inspected_claw.format, SyncExtraConfigFormat::Jsonc);
+        assert!(inspected_claw.supports_nested);
+        let models_node = inspected_claw
+            .nodes
+            .iter()
+            .find(|n| n.key == "models")
+            .unwrap();
+        assert!(!models_node.managed);
+        assert!(
+            models_node
+                .children
+                .iter()
+                .find(|n| n.key == "providers")
+                .unwrap()
+                .managed
+        );
+        assert!(
+            !models_node
+                .children
+                .iter()
+                .find(|n| n.key == "mode")
+                .unwrap()
+                .managed
+        );
+
+        let entries = vec![
+            entry_with_filter(
+                SyncExtraRoot::Opencode,
+                "opencode.jsonc",
+                true,
+                SyncExtraJsonFilterMode::Exclude,
+                &[&["ui", "localWindow"]],
+            ),
+            entry_with_filter(
+                SyncExtraRoot::Openclaw,
+                "openclaw.json",
+                true,
+                SyncExtraJsonFilterMode::Include,
+                &[&["models", "mode"], &["models", "providers"], &["tools"]],
+            ),
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Opencode => Ok(src_opencode.clone()),
+                SyncExtraRoot::Openclaw => Ok(src_openclaw.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_jsonc_raw =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Opencode, "opencode.jsonc"))
+                .unwrap();
+        assert!(archived_jsonc_raw.contains("// OpenCode remote settings"));
+        let archived_jsonc: Value = json5::from_str(&archived_jsonc_raw).unwrap();
+        assert!(archived_jsonc.get("mcp").is_none());
+        assert!(archived_jsonc.get("provider").is_none());
+        assert!(archived_jsonc.get("model").is_none());
+        assert!(archived_jsonc["ui"].get("localWindow").is_none());
+        assert_eq!(archived_jsonc["ui"]["fontSize"], 15);
+
+        let archived_claw_raw =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Openclaw, "openclaw.json"))
+                .unwrap();
+        let archived_claw: Value = json5::from_str(&archived_claw_raw).unwrap();
+        assert!(archived_claw["models"].get("providers").is_none());
+        assert_eq!(archived_claw["models"]["mode"], "merge");
+        assert_eq!(archived_claw["tools"]["profile"], "coding");
+        assert!(archived_claw.get("agents").is_none());
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Opencode => Ok(dst_opencode.clone()),
+                SyncExtraRoot::Openclaw => Ok(dst_openclaw.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 2);
+        backup.commit();
+
+        let merged_jsonc_raw = fs::read_to_string(&dst_jsonc).unwrap();
+        assert!(merged_jsonc_raw.contains("// Local comment must stay"));
+        let merged_jsonc: Value = json5::from_str(&merged_jsonc_raw).unwrap();
+        assert_eq!(merged_jsonc["mcp"]["local_srv"]["type"], "remote");
+        assert_eq!(merged_jsonc["provider"]["local"]["apiKey"], "sk-local");
+        assert_eq!(merged_jsonc["model"], "local/m0");
+        assert_eq!(merged_jsonc["theme"], "tokyo");
+        assert_eq!(merged_jsonc["ui"]["fontSize"], 15);
+        assert_eq!(merged_jsonc["ui"]["localWindow"], "dst-window");
+
+        let merged_claw_raw = fs::read_to_string(&dst_claw).unwrap();
+        assert!(merged_claw_raw.contains("// Keep local OpenClaw header"));
+        let merged_claw: Value = json5::from_str(&merged_claw_raw).unwrap();
+        assert_eq!(merged_claw["models"]["mode"], "merge");
+        assert_eq!(
+            merged_claw["models"]["providers"]["local"]["apiKey"],
+            "sk-local"
+        );
+        assert!(merged_claw["models"]["providers"].get("remote").is_none());
+        assert_eq!(merged_claw["agents"]["defaults"]["model"], "local-model");
+        assert_eq!(merged_claw["agents"]["defaults"]["localOnly"], "keep-local");
+        assert_eq!(merged_claw["tools"]["profile"], "coding");
+
+        // 二次还原完全幂等
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Opencode => Ok(dst_opencode.clone()),
+                SyncExtraRoot::Openclaw => Ok(dst_openclaw.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+    }
+
+    #[test]
+    fn toml_nested_field_filter_exclude_include_and_inline_tables() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_codex = src_tmp.path().join(".codex");
+        let dst_codex = dst_tmp.path().join(".codex");
+        fs::create_dir_all(&src_codex).unwrap();
+        fs::create_dir_all(&dst_codex).unwrap();
+
+        let src_cfg = src_codex.join("config.toml");
+        let dst_cfg = dst_codex.join("config.toml");
+        fs::write(
+            &src_cfg,
+            r#"# Codex remote config
+model = "gpt-remote"
+approval_policy = "on-request"
+api_token = "sk-should-redact"
+
+[mcp_servers.remote]
+command = "npx"
+
+[agents]
+default_subagent_model = "gpt-remote-mini"
+max_threads = 8
+
+[features]
+shell_snapshot = true
+local_only_flag = false
+
+[projects]
+shared = { trust_level = "trusted", local_note = "src-note" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &dst_cfg,
+            r#"# Local Codex comment
+model = "gpt-local"
+approval_policy = "never"
+stale_key = "remove-me"
+
+[mcp_servers.local]
+command = "local-mcp"
+
+[agents]
+default_subagent_model = "gpt-local-mini"
+max_threads = 2
+
+[features]
+shell_snapshot = false
+local_only_flag = true
+
+[projects]
+shared = { trust_level = "untrusted", local_note = "dst-note" }
+"#,
+        )
+        .unwrap();
+
+        let src_rules = vec![ManagedConfigRule {
+            path: src_cfg.clone(),
+            kind: ManagedConfigKind::CodexConfigToml,
+        }];
+        let dst_rules = vec![ManagedConfigRule {
+            path: dst_cfg.clone(),
+            kind: ManagedConfigKind::CodexConfigToml,
+        }];
+
+        // 检视 TOML 树：托管键锁定、嵌套表与内联表展开、敏感键脱敏
+        let inspected = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Codex,
+            "config.toml",
+            |_| Ok(src_codex.clone()),
+            &src_rules,
+        )
+        .unwrap();
+        assert_eq!(inspected.format, SyncExtraConfigFormat::Toml);
+        assert!(inspected.supports_nested);
+        assert!(inspected.has_managed_fields);
+        assert!(
+            inspected
+                .nodes
+                .iter()
+                .find(|n| n.key == "model")
+                .unwrap()
+                .managed
+        );
+        assert!(
+            inspected
+                .nodes
+                .iter()
+                .find(|n| n.key == "mcp_servers")
+                .unwrap()
+                .managed
+        );
+        assert_eq!(
+            inspected
+                .nodes
+                .iter()
+                .find(|n| n.key == "api_token")
+                .unwrap()
+                .preview
+                .as_deref(),
+            Some("••••••")
+        );
+        let agents_node = inspected.nodes.iter().find(|n| n.key == "agents").unwrap();
+        assert!(!agents_node.managed);
+        assert!(
+            agents_node
+                .children
+                .iter()
+                .find(|n| n.key == "default_subagent_model")
+                .unwrap()
+                .managed
+        );
+        assert!(
+            !agents_node
+                .children
+                .iter()
+                .find(|n| n.key == "max_threads")
+                .unwrap()
+                .managed
+        );
+
+        let entries = vec![entry_with_filter(
+            SyncExtraRoot::Codex,
+            "config.toml",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[
+                &["features", "local_only_flag"],
+                &["projects", "shared", "local_note"],
+                &["api_token"],
+            ],
+        )];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |_| Ok(src_codex.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_raw =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Codex, "config.toml")).unwrap();
+        assert!(archived_raw.contains("# Codex remote config"));
+        assert!(!archived_raw.contains("gpt-remote"));
+        assert!(!archived_raw.contains("mcp_servers"));
+        assert!(!archived_raw.contains("local_only_flag"));
+        assert!(!archived_raw.contains("local_note"));
+        assert!(!archived_raw.contains("sk-should-redact"));
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_codex.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        backup.commit();
+
+        let merged_raw = fs::read_to_string(&dst_cfg).unwrap();
+        assert!(merged_raw.contains("# Local Codex comment"));
+        let merged: DocumentMut = merged_raw.parse().unwrap();
+        assert_eq!(merged["model"].as_str(), Some("gpt-local"));
+        assert_eq!(merged["approval_policy"].as_str(), Some("on-request"));
+        assert!(merged.get("stale_key").is_none());
+        assert_eq!(
+            merged["mcp_servers"]["local"]["command"].as_str(),
+            Some("local-mcp")
+        );
+        assert_eq!(
+            merged["agents"]["default_subagent_model"].as_str(),
+            Some("gpt-local-mini")
+        );
+        assert_eq!(merged["agents"]["max_threads"].as_integer(), Some(8));
+        assert_eq!(merged["features"]["shell_snapshot"].as_bool(), Some(true));
+        assert_eq!(merged["features"]["local_only_flag"].as_bool(), Some(true));
+        assert_eq!(
+            merged["projects"]["shared"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(
+            merged["projects"]["shared"]["local_note"].as_str(),
+            Some("dst-note")
+        );
+
+        // 二次应用完全幂等
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_codex.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+
+        // Include 模式：即便尝试包含托管键 model，也仍保留本地 model
+        let include_entries = vec![entry_with_filter(
+            SyncExtraRoot::Codex,
+            "config.toml",
+            true,
+            SyncExtraJsonFilterMode::Include,
+            &[&["model"], &["features", "shell_snapshot"]],
+        )];
+        let include_zip = src_tmp.path().join("include.zip");
+        assert!(zip_extra_paths_with_rules(
+            &include_entries,
+            &include_zip,
+            |_| Ok(src_codex.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+        let include_staged =
+            extract_extra_zip_to_staging(&fs::read(&include_zip).unwrap()).unwrap();
+        let archived_inc: DocumentMut =
+            fs::read_to_string(include_staged.entry_source(SyncExtraRoot::Codex, "config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert!(archived_inc.get("model").is_none());
+        assert!(archived_inc.get("approval_policy").is_none());
+        assert_eq!(
+            archived_inc["features"]["shell_snapshot"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn dotenv_field_filter_exclude_include_and_gemini_managed_floor() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_gemini = src_tmp.path().join(".gemini");
+        let dst_gemini = dst_tmp.path().join(".gemini");
+        fs::create_dir_all(&src_gemini).unwrap();
+        fs::create_dir_all(&dst_gemini).unwrap();
+
+        let src_env = src_gemini.join(".env");
+        let dst_env = dst_gemini.join(".env");
+        fs::write(
+            &src_env,
+            "# Shared Gemini env\nGEMINI_API_KEY=sk-remote\nSHARED_FLAG=on\nLOCAL_PATH=/workspace/remote\nCUSTOM_TOKEN=secret-123\n",
+        )
+        .unwrap();
+        fs::write(
+            &dst_env,
+            "\u{feff}# Local env header\r\nexport GEMINI_API_KEY=sk-local\r\nSHARED_FLAG=off\r\nLOCAL_PATH=/workspace/local\r\nOLD_STALE=1\r\n",
+        )
+        .unwrap();
+
+        let src_rules = vec![ManagedConfigRule {
+            path: src_env.clone(),
+            kind: ManagedConfigKind::GeminiDotenv,
+        }];
+        let dst_rules = vec![ManagedConfigRule {
+            path: dst_env.clone(),
+            kind: ManagedConfigKind::GeminiDotenv,
+        }];
+
+        let inspected = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Gemini,
+            ".env",
+            |_| Ok(src_gemini.clone()),
+            &src_rules,
+        )
+        .unwrap();
+        assert_eq!(inspected.format, SyncExtraConfigFormat::Dotenv);
+        assert!(!inspected.supports_nested);
+        assert!(inspected.has_managed_fields);
+        assert!(
+            inspected
+                .nodes
+                .iter()
+                .find(|n| n.key == "GEMINI_API_KEY")
+                .unwrap()
+                .managed
+        );
+        assert_eq!(
+            inspected
+                .nodes
+                .iter()
+                .find(|n| n.key == "CUSTOM_TOKEN")
+                .unwrap()
+                .preview
+                .as_deref(),
+            Some("••••••")
+        );
+
+        let entries = vec![entry_with_filter(
+            SyncExtraRoot::Gemini,
+            ".env",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["LOCAL_PATH"], &["CUSTOM_TOKEN"]],
+        )];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |_| Ok(src_gemini.clone()),
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Gemini, ".env")).unwrap();
+        assert!(!archived.contains("GEMINI_API_KEY"));
+        assert!(!archived.contains("LOCAL_PATH"));
+        assert!(!archived.contains("CUSTOM_TOKEN"));
+        assert!(archived.contains("SHARED_FLAG=on"));
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_gemini.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 1);
+        backup.commit();
+
+        let merged = fs::read_to_string(&dst_env).unwrap();
+        assert!(merged.starts_with('\u{feff}'));
+        assert!(merged.contains("\r\n"));
+        assert!(merged.contains("# Local env header"));
+        assert!(merged.contains("export GEMINI_API_KEY=sk-local"));
+        assert!(merged.contains("SHARED_FLAG=on"));
+        assert!(merged.contains("LOCAL_PATH=/workspace/local"));
+        assert!(!merged.contains("OLD_STALE"));
+        assert!(!merged.contains("CUSTOM_TOKEN"));
+
+        // 幂等性验证
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |_| Ok(dst_gemini.clone()),
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
+    }
+
+    #[test]
+    fn yaml_top_level_field_filter_and_omp_models_managed_sync() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        let src_hermes = src_tmp.path().join(".hermes");
+        let dst_hermes = dst_tmp.path().join(".hermes");
+        let src_omp = src_tmp.path().join("omp");
+        let dst_omp = dst_tmp.path().join("omp");
+        for dir in [&src_hermes, &dst_hermes, &src_omp, &dst_omp] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let src_h = src_hermes.join("config.yaml");
+        let dst_h = dst_hermes.join("config.yaml");
+        fs::write(
+            &src_h,
+            "# Shared Hermes header\nmodel:\n  provider: remote\nmcp_servers:\n  r:\n    command: npx\nagent:\n  max_turns: 90\nlocal_paths:\n  workdir: /workspace/remote\nui:\n  theme: dark\n",
+        )
+        .unwrap();
+        fs::write(
+            &dst_h,
+            "\u{feff}# Local Hermes header\r\nmodel:\r\n  provider: local\r\nmcp_servers:\r\n  l:\r\n    command: local-mcp\r\nagent:\r\n  max_turns: 20\r\nlocal_paths:\r\n  workdir: /workspace/local\r\nstale_block:\r\n  enabled: true\r\n...\r\n",
+        )
+        .unwrap();
+
+        let src_omp_models = src_omp.join("models.yml");
+        let dst_omp_models = dst_omp.join("models.yml");
+        fs::write(
+            &src_omp_models,
+            "# OMP models\nproviders:\n  remote_p:\n    apiKey: sk-remote\nshared_defaults:\n  timeout: 30\n",
+        )
+        .unwrap();
+        fs::write(
+            &dst_omp_models,
+            "providers:\n  local_p:\n    apiKey: sk-local\nshared_defaults:\n  timeout: 10\n",
+        )
+        .unwrap();
+
+        let src_rules = vec![
+            ManagedConfigRule {
+                path: src_h.clone(),
+                kind: ManagedConfigKind::HermesConfigYaml,
+            },
+            ManagedConfigRule {
+                path: src_omp_models.clone(),
+                kind: ManagedConfigKind::OmpModelsYaml,
+            },
+        ];
+        let dst_rules = vec![
+            ManagedConfigRule {
+                path: dst_h.clone(),
+                kind: ManagedConfigKind::HermesConfigYaml,
+            },
+            ManagedConfigRule {
+                path: dst_omp_models.clone(),
+                kind: ManagedConfigKind::OmpModelsYaml,
+            },
+        ];
+
+        // 检视 YAML：顶层节点无 children，托管键标记正确
+        let inspected_h = inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Hermes,
+            "config.yaml",
+            |_| Ok(src_hermes.clone()),
+            &src_rules,
+        )
+        .unwrap();
+        assert_eq!(inspected_h.format, SyncExtraConfigFormat::Yaml);
+        assert!(!inspected_h.supports_nested);
+        assert!(inspected_h.has_managed_fields);
+        assert!(
+            inspected_h
+                .nodes
+                .iter()
+                .find(|n| n.key == "mcp_servers")
+                .unwrap()
+                .managed
+        );
+        let agent_node = inspected_h.nodes.iter().find(|n| n.key == "agent").unwrap();
+        assert!(!agent_node.managed);
+        assert!(agent_node.children.is_empty());
+
+        // 顶层序列 YAML（如 DSH patch）检视报错
+        fs::write(src_hermes.join("seq.yml"), "- id: demo\n").unwrap();
+        assert!(inspect_sync_extra_json_fields_with_rules(
+            SyncExtraRoot::Hermes,
+            "seq.yml",
+            |_| Ok(src_hermes.clone()),
+            &[],
+        )
+        .is_err());
+
+        let entries = vec![
+            entry_with_filter(
+                SyncExtraRoot::Hermes,
+                "config.yaml",
+                true,
+                SyncExtraJsonFilterMode::Exclude,
+                &[&["local_paths"]],
+            ),
+            entry(SyncExtraRoot::Omp, "models.yml", true),
+        ];
+
+        let zip_path = src_tmp.path().join(REMOTE_EXTRA_ZIP);
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &zip_path,
+            |root| match root {
+                SyncExtraRoot::Hermes => Ok(src_hermes.clone()),
+                SyncExtraRoot::Omp => Ok(src_omp.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &src_rules,
+        )
+        .unwrap());
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
+        let archived_h =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Hermes, "config.yaml")).unwrap();
+        assert!(!archived_h.contains("mcp_servers"));
+        assert!(!archived_h.contains("local_paths"));
+        assert!(archived_h.contains("max_turns: 90"));
+        assert!(archived_h.contains("theme: dark"));
+
+        let archived_omp =
+            fs::read_to_string(staged.entry_source(SyncExtraRoot::Omp, "models.yml")).unwrap();
+        assert!(!archived_omp.contains("sk-remote"));
+        assert!(archived_omp.contains("timeout: 30"));
+
+        let backup = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Hermes => Ok(dst_hermes.clone()),
+                SyncExtraRoot::Omp => Ok(dst_omp.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert_eq!(backup.targets.len(), 2);
+        backup.commit();
+
+        let merged_h_raw = fs::read_to_string(&dst_h).unwrap();
+        assert!(merged_h_raw.starts_with('\u{feff}'));
+        assert!(merged_h_raw.contains("\r\n"));
+        assert!(merged_h_raw.contains("# Local Hermes header"));
+        assert!(merged_h_raw.trim_end().ends_with("..."));
+        let merged_h: serde_yaml::Value =
+            serde_yaml::from_str(merged_h_raw.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(merged_h["model"]["provider"].as_str(), Some("local"));
+        assert_eq!(
+            merged_h["mcp_servers"]["l"]["command"].as_str(),
+            Some("local-mcp")
+        );
+        assert_eq!(merged_h["agent"]["max_turns"].as_i64(), Some(90));
+        assert_eq!(
+            merged_h["local_paths"]["workdir"].as_str(),
+            Some("/workspace/local")
+        );
+        assert_eq!(merged_h["ui"]["theme"].as_str(), Some("dark"));
+        assert!(merged_h.get("stale_block").is_none());
+
+        let merged_omp: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&dst_omp_models).unwrap()).unwrap();
+        assert_eq!(
+            merged_omp["providers"]["local_p"]["apiKey"].as_str(),
+            Some("sk-local")
+        );
+        assert!(merged_omp["providers"].get("remote_p").is_none());
+        assert_eq!(merged_omp["shared_defaults"]["timeout"].as_i64(), Some(30));
+
+        // 幂等性验证
+        let second = apply_staged_extra_paths_with_rules(
+            &staged,
+            &entries,
+            |root| match root {
+                SyncExtraRoot::Hermes => Ok(dst_hermes.clone()),
+                SyncExtraRoot::Omp => Ok(dst_omp.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &dst_rules,
+        )
+        .unwrap();
+        assert!(second.targets.is_empty());
     }
 }
