@@ -9860,8 +9860,8 @@ api_key = "PROXY_MANAGED"
         let dst_cfg = dst_codex.join("config.toml");
         fs::write(
             &src_cfg,
-            r#"# Codex remote config
-model = "gpt-remote"
+            r#"model = "gpt-remote"
+# Shared approval comment
 approval_policy = "on-request"
 api_token = "sk-should-redact"
 
@@ -9995,7 +9995,7 @@ shared = { trust_level = "untrusted", local_note = "dst-note" }
         let staged = extract_extra_zip_to_staging(&fs::read(&zip_path).unwrap()).unwrap();
         let archived_raw =
             fs::read_to_string(staged.entry_source(SyncExtraRoot::Codex, "config.toml")).unwrap();
-        assert!(archived_raw.contains("# Codex remote config"));
+        assert!(archived_raw.contains("# Shared approval comment"));
         assert!(!archived_raw.contains("gpt-remote"));
         assert!(!archived_raw.contains("mcp_servers"));
         assert!(!archived_raw.contains("local_only_flag"));
