@@ -149,6 +149,7 @@ const ALL_MOCK_ROOTS: SyncExtraRootInfo[] = [
   { id: "codex", resolvedDir: "/home/user/.codex" },
   { id: "gemini", resolvedDir: "/home/user/.gemini" },
   { id: "grokbuild", resolvedDir: "/home/user/.grok" },
+  { id: "grokbuild_desktop", resolvedDir: "/home/user/.cursor" },
   { id: "opencode", resolvedDir: "/home/user/.config/opencode" },
   { id: "openclaw", resolvedDir: "/home/user/.openclaw" },
   { id: "hermes", resolvedDir: "/home/user/.hermes" },
@@ -167,6 +168,7 @@ const ALL_MOCK_ROOTS: SyncExtraRootInfo[] = [
   { id: "zcode", resolvedDir: "/home/user/.zcode" },
   { id: "qoder", resolvedDir: "/home/user/.qoder" },
   { id: "qoder_cn", resolvedDir: "/home/user/.qoder-cn" },
+  { id: "stepcode", resolvedDir: "/home/user/.stepcode" },
 ];
 
 function renderSection() {

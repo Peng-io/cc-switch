@@ -955,6 +955,7 @@
         "codex": "Codex",
         "gemini": "Gemini CLI",
         "grokbuild": "Grok Build",
+        "grokbuildDesktop": "Grok Build Desktop",
         "opencode": "OpenCode",
         "openclaw": "OpenClaw",
         "hermes": "Hermes",
@@ -972,7 +973,8 @@
         "codebuddy": "CodeBuddy CLI",
         "zcode": "ZCode",
         "qoder": "Qoder CLI (國際版)",
-        "qoderCn": "Qoder CLI (國內版)"
+        "qoderCn": "Qoder CLI (國內版)",
+        "stepcode": "Step Code"
       },
       "errors": {
         "empty": "路徑不能為空",

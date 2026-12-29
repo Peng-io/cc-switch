@@ -420,6 +420,7 @@ export type SyncExtraRoot =
   | "codex"
   | "gemini"
   | "grokbuild"
+  | "grokbuild_desktop"
   | "opencode"
   | "openclaw"
   | "hermes"
@@ -437,7 +438,8 @@ export type SyncExtraRoot =
   | "codebuddy"
   | "zcode"
   | "qoder"
-  | "qoder_cn";
+  | "qoder_cn"
+  | "stepcode";
 
 export type SyncExtraJsonFilterMode = "exclude" | "include";
 

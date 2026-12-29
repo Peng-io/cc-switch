@@ -68,6 +68,12 @@ export const SYNC_EXTRA_ROOTS = [
     labelKey: "settings.syncExtraPaths.roots.grokbuild",
   },
   {
+    id: "grokbuild_desktop",
+    app: "grokbuild",
+    badge: "desktop",
+    labelKey: "settings.syncExtraPaths.roots.grokbuildDesktop",
+  },
+  {
     id: "opencode",
     app: "opencode",
     labelKey: "settings.syncExtraPaths.roots.opencode",
@@ -158,6 +164,11 @@ export const SYNC_EXTRA_ROOTS = [
     id: "qoder_cn",
     app: "qoder",
     labelKey: "settings.syncExtraPaths.roots.qoderCn",
+  },
+  {
+    id: "stepcode",
+    app: "stepcode",
+    labelKey: "settings.syncExtraPaths.roots.stepcode",
   },
 ] as const satisfies readonly SyncExtraRootOption[];
 
