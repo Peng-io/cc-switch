@@ -128,10 +128,16 @@ export function SettingsPage({
   const queryClient = useQueryClient();
 
   const handleImportSuccess = useCallback(async () => {
-    await queryClient.invalidateQueries({
-      queryKey: ["syncExtraPaths"],
-      refetchType: "all",
-    });
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: ["syncExtraPaths"],
+        refetchType: "all",
+      }),
+      queryClient.invalidateQueries({
+        queryKey: ["disabledSyncExtraPaths"],
+        refetchType: "all",
+      }),
+    ]);
     await onImportSuccess?.();
   }, [onImportSuccess, queryClient]);
 

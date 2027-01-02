@@ -711,6 +711,10 @@ pub struct AppSettings {
     pub preferred_cli_paths: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub disabled_cli_paths: std::collections::BTreeMap<String, Vec<String>>,
+    /// 本机停用的自定义同步路径（`root` -> 规范化相对路径列表）。
+    /// 仅在当前设备生效，不随数据库同步；只经专用命令修改。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub disabled_sync_extra_paths: std::collections::BTreeMap<String, Vec<String>>,
     /// Auth Center service section IDs explicitly hidden by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_auth_sections: Option<Vec<String>>,
@@ -942,6 +946,7 @@ impl Default for AppSettings {
             app_order: None,
             preferred_cli_paths: Default::default(),
             disabled_cli_paths: Default::default(),
+            disabled_sync_extra_paths: Default::default(),
             hidden_auth_sections: None,
             auth_section_order: None,
             managed_apps: None,
@@ -1492,6 +1497,7 @@ fn update_settings_inner(
         // 启用名单和功能名单同理：只经 [`set_app_managed`] / [`set_feature_enabled`] 改，这期间也可能变了。
         new_settings.managed_apps = guard.managed_apps.clone();
         new_settings.disabled_features = guard.disabled_features.clone();
+        new_settings.disabled_sync_extra_paths = guard.disabled_sync_extra_paths.clone();
     }
     new_settings.preferred_cli_paths = guard.preferred_cli_paths.clone();
     new_settings.disabled_cli_paths = guard.disabled_cli_paths.clone();
@@ -1748,6 +1754,101 @@ pub fn apply_initial_setup(
 /// 这项功能是不是关着。门控点一律经 [`crate::scope::Feature`]，不要直接调这里。
 pub(crate) fn feature_disabled(feature: crate::scope::Feature) -> bool {
     read_settings().feature_disabled(feature)
+}
+
+pub fn disabled_sync_extra_paths() -> std::collections::BTreeMap<String, Vec<String>> {
+    read_settings().disabled_sync_extra_paths.clone()
+}
+
+pub fn is_sync_extra_path_locally_disabled(root: &str, normalized_path: &str) -> bool {
+    read_settings()
+        .disabled_sync_extra_paths
+        .get(root)
+        .is_some_and(|paths| {
+            paths
+                .iter()
+                .any(|saved| saved.eq_ignore_ascii_case(normalized_path))
+        })
+}
+
+pub fn set_sync_extra_path_locally_disabled(
+    root: &str,
+    normalized_path: &str,
+    disabled: bool,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, AppError> {
+    let mut updated = std::collections::BTreeMap::new();
+    mutate_settings(|settings| {
+        if disabled {
+            let list = settings
+                .disabled_sync_extra_paths
+                .entry(root.to_string())
+                .or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|saved| saved.eq_ignore_ascii_case(normalized_path))
+            {
+                *existing = normalized_path.to_string();
+            } else {
+                list.push(normalized_path.to_string());
+            }
+            list.sort_by(|a, b| {
+                a.to_ascii_lowercase()
+                    .cmp(&b.to_ascii_lowercase())
+                    .then_with(|| a.cmp(b))
+            });
+        } else {
+            let should_remove_root =
+                if let Some(list) = settings.disabled_sync_extra_paths.get_mut(root) {
+                    list.retain(|saved| !saved.eq_ignore_ascii_case(normalized_path));
+                    list.is_empty()
+                } else {
+                    false
+                };
+            if should_remove_root {
+                settings.disabled_sync_extra_paths.remove(root);
+            }
+        }
+        updated = settings.disabled_sync_extra_paths.clone();
+    })?;
+    Ok(updated)
+}
+
+pub fn retain_disabled_sync_extra_paths<F>(
+    mut keep: F,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, AppError>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    let mut guard = write_settings();
+    let mut next_map = std::collections::BTreeMap::new();
+    let mut changed = false;
+
+    for (root, paths) in &guard.disabled_sync_extra_paths {
+        let mut retained = Vec::with_capacity(paths.len());
+        for path in paths {
+            if keep(root.as_str(), path.as_str()) {
+                retained.push(path.clone());
+            } else {
+                changed = true;
+            }
+        }
+        if !retained.is_empty() {
+            next_map.insert(root.clone(), retained);
+        } else if !paths.is_empty() {
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(guard.disabled_sync_extra_paths.clone());
+    }
+
+    let mut next = guard.clone();
+    next.disabled_sync_extra_paths = next_map.clone();
+    next.normalize_paths();
+    save_settings_file(&next)?;
+    *guard = next;
+    Ok(next_map)
 }
 
 /// 打开或关掉一项功能。返回名单有没有变。

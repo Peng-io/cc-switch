@@ -18,8 +18,9 @@ use crate::error::AppError;
 use crate::services::skill::{skill_state_read_guard, skill_state_write_guard};
 use crate::services::sync_crypto;
 use crate::services::sync_extra_paths::{
-    apply_staged_extra_paths, extract_extra_zip_to_staging, normalize_and_validate_extra_paths,
-    zip_extra_paths, ExtraPathsBackup,
+    apply_staged_extra_paths, extra_paths_state_read_guard, extra_paths_state_write_guard,
+    extract_extra_zip_to_staging, normalize_and_validate_extra_paths,
+    prune_orphan_disabled_sync_extra_paths, zip_extra_paths, ExtraPathsBackup, SyncExtraPathEntry,
 };
 
 // Re-export archive functions for use by transport layers.
@@ -394,6 +395,7 @@ pub(crate) fn build_local_snapshot(
     // Keep the DB's skill rows and the filesystem SSOT at one logical point in
     // time. Skill writers take the matching write guard around both mutations.
     let _skill_state_guard = skill_state_read_guard();
+    let _extra_state_guard = extra_paths_state_read_guard();
 
     // Export database and custom sync paths from the same point-in-time snapshot
     let (sql_string, raw_extra_paths) = db.export_sql_and_extra_paths_for_sync()?;
@@ -656,6 +658,7 @@ pub(crate) fn apply_snapshot(
     // Exclude installs, uninstalls, updates, and local projection while Skills
     // are backed up/replaced and the corresponding database snapshot is applied.
     let _skill_state_guard = skill_state_write_guard();
+    let _extra_state_guard = extra_paths_state_write_guard();
     let skills_backup = backup_current_skills()?;
 
     if let Err(skills_err) = restore_skills_zip(skills_zip) {
@@ -663,12 +666,14 @@ pub(crate) fn apply_snapshot(
     }
 
     let mut extra_backup: Option<ExtraPathsBackup> = None;
+    let mut synced_extra_paths: Vec<SyncExtraPathEntry> = Vec::new();
     let db_result = db.import_sql_string_for_sync_with_staging_hook(sql_str, |staging_conn| {
         let extra_paths = crate::database::Database::read_sync_extra_paths_from_conn(staging_conn)?;
         let extra_paths = normalize_and_validate_extra_paths(extra_paths)?;
         if let Some(staged) = staged_extra.as_ref() {
             extra_backup = Some(apply_staged_extra_paths(staged, &extra_paths)?);
         }
+        synced_extra_paths = extra_paths;
         Ok(())
     });
 
@@ -694,6 +699,7 @@ pub(crate) fn apply_snapshot(
     if let Some(backup) = extra_backup {
         backup.commit();
     }
+    prune_orphan_disabled_sync_extra_paths(&synced_extra_paths);
 
     Ok(())
 }

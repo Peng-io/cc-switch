@@ -370,6 +370,22 @@ export const settingsApi = {
     return await invoke("set_sync_extra_paths", { paths });
   },
 
+  async getDisabledSyncExtraPaths(): Promise<Record<string, string[]>> {
+    return await invoke("get_disabled_sync_extra_paths");
+  },
+
+  async setSyncExtraPathLocalActive(
+    root: SyncExtraRoot,
+    path: string,
+    active: boolean,
+  ): Promise<Record<string, string[]>> {
+    return await invoke("set_sync_extra_path_local_active", {
+      root,
+      path,
+      active,
+    });
+  },
+
   async getSyncExtraRoots(): Promise<SyncExtraRootInfo[]> {
     return await invoke("get_sync_extra_roots");
   },

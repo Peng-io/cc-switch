@@ -1687,6 +1687,8 @@ pub fn run() {
             commands::s3_sync_fetch_remote_info,
             commands::get_sync_extra_paths,
             commands::set_sync_extra_paths,
+            commands::get_disabled_sync_extra_paths,
+            commands::set_sync_extra_path_local_active,
             commands::get_sync_extra_roots,
             commands::list_sync_extra_root_entries,
             commands::inspect_sync_extra_json_fields,

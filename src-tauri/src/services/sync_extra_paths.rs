@@ -3,10 +3,11 @@
 //! 覆盖全部受支持应用的配置根目录，仅允许在受控根目录下同步相对路径，复用与
 //! `skills.zip` 相同的体积/条目上限与「同文件系统 staging → 原子 rename → 失败逆序回滚」语义。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -76,6 +77,60 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 
 fn default_enabled() -> bool {
     true
+}
+
+/// 协调自定义同步路径数据库列表、本机生效开关与 `extra-stash` 暂存目录的一致性。
+///
+/// 锁顺序：`sync_mutex` -> `skill_state_lock` -> `extra_paths_state_lock` -> `Database.conn` / `settings_store`。
+fn extra_paths_state_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
+pub(crate) fn extra_paths_state_read_guard() -> RwLockReadGuard<'static, ()> {
+    extra_paths_state_lock().read().unwrap_or_else(|poisoned| {
+        log::warn!("Extra paths state read lock was poisoned; recovering protected state");
+        poisoned.into_inner()
+    })
+}
+
+pub(crate) fn extra_paths_state_write_guard() -> RwLockWriteGuard<'static, ()> {
+    extra_paths_state_lock().write().unwrap_or_else(|poisoned| {
+        log::warn!("Extra paths state write lock was poisoned; recovering protected state");
+        poisoned.into_inner()
+    })
+}
+
+pub(crate) fn get_extra_stash_base_dir() -> PathBuf {
+    crate::config::get_app_config_dir().join("extra-stash")
+}
+
+fn stash_entry_path(stash_base_dir: &Path, root: SyncExtraRoot, norm_path: &str) -> PathBuf {
+    join_relative_path(&stash_base_dir.join(root.as_str()), norm_path)
+}
+
+fn is_entry_locally_disabled(
+    disabled_map: &BTreeMap<String, Vec<String>>,
+    root: SyncExtraRoot,
+    norm_path: &str,
+) -> bool {
+    disabled_map
+        .get(root.as_str())
+        .is_some_and(|paths| paths.iter().any(|p| p.eq_ignore_ascii_case(norm_path)))
+}
+
+fn cleanup_empty_stash_ancestors(stash_base_dir: &Path, leaf: &Path) {
+    let mut cur = leaf.parent();
+    while let Some(dir) = cur {
+        if paths_equal(dir, stash_base_dir) || !path_is_within_root(dir, stash_base_dir) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    let _ = fs::remove_dir(stash_base_dir);
 }
 
 /// 受支持的自定义同步根目录（覆盖全部应用及多目录/双版本）。
@@ -1409,15 +1464,83 @@ pub fn inspect_sync_extra_json_fields(
     root: SyncExtraRoot,
     path: &str,
 ) -> Result<SyncExtraJsonInspectResult, AppError> {
-    let managed_configs = collect_managed_config_rules();
-    inspect_sync_extra_json_fields_with_rules(root, path, |r| r.resolve_dir(), &managed_configs)
+    inspect_sync_extra_json_fields_with_filter(root, path, None)
 }
 
+/// 结合当前条目已保存的筛选规则与本机暂存区状态检视结构化配置文件字段树。
+pub fn inspect_sync_extra_json_fields_with_filter(
+    root: SyncExtraRoot,
+    path: &str,
+    current_filter: Option<&SyncExtraJsonFilter>,
+) -> Result<SyncExtraJsonInspectResult, AppError> {
+    let _state_guard = extra_paths_state_read_guard();
+    let managed_configs = collect_managed_config_rules();
+    let disabled_map = crate::settings::disabled_sync_extra_paths();
+    let stash_base = get_extra_stash_base_dir();
+    inspect_sync_extra_json_fields_with_local_state(
+        root,
+        path,
+        |r| r.resolve_dir(),
+        &managed_configs,
+        &disabled_map,
+        Some(&stash_base),
+        current_filter,
+    )
+}
+
+#[cfg(test)]
 fn inspect_sync_extra_json_fields_with_rules(
+    root: SyncExtraRoot,
+    raw_path: &str,
+    resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<SyncExtraJsonInspectResult, AppError> {
+    inspect_sync_extra_json_fields_with_local_state(
+        root,
+        raw_path,
+        resolve_root,
+        managed_configs,
+        &BTreeMap::new(),
+        None,
+        None,
+    )
+}
+
+fn read_bounded_inspect_file(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppError::io(path, err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(localized(
+            "sync.extra_paths.target_symlink",
+            format!("目标路径是符号链接，无法读取字段: {}", path.display()),
+            format!("Target path is a symlink: {}", path.display()),
+        ));
+    }
+    if meta.is_dir() {
+        return Err(json_filter_directory_error(path));
+    }
+    if meta.len() > MAX_JSON_INSPECT_BYTES {
+        let max_mb = MAX_JSON_INSPECT_BYTES / 1024 / 1024;
+        return Err(localized(
+            "sync.extra_paths.json_inspect_too_large",
+            format!("配置文件过大，超过字段检视上限（{max_mb} MB）"),
+            format!("Config file is too large to inspect fields (limit {max_mb} MB)"),
+        ));
+    }
+    fs::read(path).map(Some).map_err(|e| AppError::io(path, e))
+}
+
+fn inspect_sync_extra_json_fields_with_local_state(
     root: SyncExtraRoot,
     raw_path: &str,
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     managed_configs: &[ManagedConfigRule],
+    disabled_map: &BTreeMap<String, Vec<String>>,
+    stash_base_dir: Option<&Path>,
+    current_filter: Option<&SyncExtraJsonFilter>,
 ) -> Result<SyncExtraJsonInspectResult, AppError> {
     let norm_path = normalize_and_validate_relative_path(raw_path)?;
     let Some(path_format) = detect_config_format_from_name(&norm_path) else {
@@ -1439,9 +1562,10 @@ fn inspect_sync_extra_json_fields_with_rules(
         .map(managed_config_format)
         .unwrap_or(path_format);
     let supports_nested = format.supports_nested();
+    let locally_disabled = is_entry_locally_disabled(disabled_map, root, &norm_path);
 
-    match fs::metadata(&root_dir) {
-        Ok(meta) if meta.is_dir() => {}
+    let root_exists = match fs::metadata(&root_dir) {
+        Ok(meta) if meta.is_dir() => true,
         Ok(_) => {
             return Err(localized(
                 "sync.extra_paths.not_a_directory",
@@ -1449,86 +1573,83 @@ fn inspect_sync_extra_json_fields_with_rules(
                 format!("Target path is not a directory: {}", root_dir.display()),
             ));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SyncExtraJsonInspectResult {
-                root,
-                path: norm_path,
-                resolved_path,
-                format,
-                supports_nested,
-                exists: false,
-                has_managed_fields: managed_kind.is_some(),
-                truncated: false,
-                nodes: Vec::new(),
-            });
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(AppError::io(&root_dir, err)),
-    }
-
-    if has_symlink_in_relative_chain(&root_dir, &norm_path) {
-        return Err(localized(
-            "sync.extra_paths.target_symlink",
-            format!(
-                "目标路径或其父目录包含符号链接，无法读取字段: {} / {norm_path}",
-                root.as_str()
-            ),
-            format!(
-                "Target path or parent contains a symlink: {} / {norm_path}",
-                root.as_str()
-            ),
-        ));
-    }
-
-    let canonical_root = canonical_or_normalized_path(&root_dir);
-    if !path_is_within_root(&canonical_target, &canonical_root) {
-        return Err(localized(
-            "sync.extra_paths.browse_escape_root",
-            format!("路径超出所选根目录范围: {} / {norm_path}", root.as_str()),
-            format!(
-                "Path escapes the selected root: {} / {norm_path}",
-                root.as_str()
-            ),
-        ));
-    }
-
-    let meta = match fs::symlink_metadata(&target) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SyncExtraJsonInspectResult {
-                root,
-                path: norm_path,
-                resolved_path,
-                format,
-                supports_nested,
-                exists: false,
-                has_managed_fields: managed_kind.is_some(),
-                truncated: false,
-                nodes: Vec::new(),
-            });
-        }
-        Err(err) => return Err(AppError::io(&target, err)),
     };
 
-    if meta.file_type().is_symlink() {
-        return Err(localized(
-            "sync.extra_paths.target_symlink",
-            format!("目标路径是符号链接，无法读取字段: {}", target.display()),
-            format!("Target path is a symlink: {}", target.display()),
-        ));
-    }
-    if meta.is_dir() {
-        return Err(json_filter_directory_error(&target));
-    }
-    if meta.len() > MAX_JSON_INSPECT_BYTES {
-        let max_mb = MAX_JSON_INSPECT_BYTES / 1024 / 1024;
-        return Err(localized(
-            "sync.extra_paths.json_inspect_too_large",
-            format!("配置文件过大，超过字段检视上限（{max_mb} MB）"),
-            format!("Config file is too large to inspect fields (limit {max_mb} MB)"),
-        ));
-    }
+    let live_raw = if root_exists {
+        if has_symlink_in_relative_chain(&root_dir, &norm_path) {
+            return Err(localized(
+                "sync.extra_paths.target_symlink",
+                format!(
+                    "目标路径或其父目录包含符号链接，无法读取字段: {} / {norm_path}",
+                    root.as_str()
+                ),
+                format!(
+                    "Target path or parent contains a symlink: {} / {norm_path}",
+                    root.as_str()
+                ),
+            ));
+        }
 
-    let raw = fs::read(&target).map_err(|e| AppError::io(&target, e))?;
+        let canonical_root = canonical_or_normalized_path(&root_dir);
+        if !path_is_within_root(&canonical_target, &canonical_root) {
+            return Err(localized(
+                "sync.extra_paths.browse_escape_root",
+                format!("路径超出所选根目录范围: {} / {norm_path}", root.as_str()),
+                format!(
+                    "Path escapes the selected root: {} / {norm_path}",
+                    root.as_str()
+                ),
+            ));
+        }
+        read_bounded_inspect_file(&target)?
+    } else {
+        None
+    };
+
+    let stash_raw = match (locally_disabled, stash_base_dir) {
+        (true, Some(stash_base)) => {
+            let stash_root = stash_base.join(root.as_str());
+            if stash_root.exists() && has_symlink_in_relative_chain(&stash_root, &norm_path) {
+                return Err(localized(
+                    "sync.extra_paths.target_symlink",
+                    format!(
+                        "暂存区路径包含符号链接，无法读取字段: {} / {norm_path}",
+                        root.as_str()
+                    ),
+                    format!(
+                        "Stash path contains a symlink: {} / {norm_path}",
+                        root.as_str()
+                    ),
+                ));
+            }
+            let stash_target = stash_entry_path(stash_base, root, &norm_path);
+            read_bounded_inspect_file(&stash_target)?
+        }
+        _ => None,
+    };
+
+    let raw = match (live_raw, stash_raw) {
+        (None, None) => {
+            return Ok(SyncExtraJsonInspectResult {
+                root,
+                path: norm_path,
+                resolved_path,
+                format,
+                supports_nested,
+                exists: false,
+                has_managed_fields: managed_kind.is_some(),
+                truncated: false,
+                nodes: Vec::new(),
+            });
+        }
+        (Some(live), None) => live,
+        (None, Some(stash)) => stash,
+        (Some(live), Some(stash)) => {
+            merge_file_bytes(managed_kind, current_filter, &target, Some(&live), &stash)?
+        }
+    };
     let mut node_count = 0usize;
     let mut truncated = false;
     let nodes = match format {
@@ -2089,9 +2210,11 @@ fn resolved_overlap_error(first: &SyncExtraPathEntry, second: &SyncExtraPathEntr
 
 struct PlannedZipEntry<'a> {
     entry: &'a SyncExtraPathEntry,
-    canonical_root: PathBuf,
+    source_canonical_root: PathBuf,
+    source_canonical_target: PathBuf,
     canonical_target: PathBuf,
-    target: PathBuf,
+    logical_target: PathBuf,
+    source_path: PathBuf,
     is_dir: bool,
 }
 
@@ -2105,12 +2228,16 @@ pub(crate) fn zip_extra_paths(
 ) -> Result<bool, AppError> {
     let managed_skills_dirs = collect_managed_skills_dirs();
     let managed_configs = collect_managed_config_rules();
-    zip_extra_paths_with_rules(
+    let disabled_map = crate::settings::disabled_sync_extra_paths();
+    let stash_base = get_extra_stash_base_dir();
+    zip_extra_paths_with_local_state(
         entries,
         dest_path,
         |root| root.resolve_dir(),
         &managed_skills_dirs,
         &managed_configs,
+        &disabled_map,
+        Some(&stash_base),
     )
 }
 
@@ -2124,12 +2251,33 @@ fn zip_extra_paths_with_roots(
     zip_extra_paths_with_rules(entries, dest_path, resolve_root, managed_skills_dirs, &[])
 }
 
+#[cfg(test)]
 fn zip_extra_paths_with_rules(
+    entries: &[SyncExtraPathEntry],
+    dest_path: &Path,
+    resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_skills_dirs: &[PathBuf],
+    managed_configs: &[ManagedConfigRule],
+) -> Result<bool, AppError> {
+    zip_extra_paths_with_local_state(
+        entries,
+        dest_path,
+        resolve_root,
+        managed_skills_dirs,
+        managed_configs,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+fn zip_extra_paths_with_local_state(
     entries: &[SyncExtraPathEntry],
     dest_path: &Path,
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     managed_skills_dirs: &[PathBuf],
     managed_configs: &[ManagedConfigRule],
+    disabled_map: &BTreeMap<String, Vec<String>>,
+    stash_base_dir: Option<&Path>,
 ) -> Result<bool, AppError> {
     let mut enabled: Vec<&SyncExtraPathEntry> = entries.iter().filter(|e| e.enabled).collect();
     if enabled.is_empty() {
@@ -2147,22 +2295,11 @@ fn zip_extra_paths_with_rules(
     for entry in enabled {
         let root_dir =
             resolve_root(entry.root).map_err(|err| resolve_root_dir_error(entry.root, err))?;
-        if !root_dir.exists() {
-            continue;
-        }
-        let target = join_relative_path(&root_dir, &entry.path);
-        let Ok(metadata) = fs::symlink_metadata(&target) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() {
-            log::warn!(
-                "[Sync] Skipping symlink extra path: {} / {}",
-                entry.root.as_str(),
-                entry.path
-            );
-            continue;
-        }
-        if has_symlink_in_relative_chain(&root_dir, &entry.path) {
+        let logical_target = join_relative_path(&root_dir, &entry.path);
+        let canonical_root = canonical_or_normalized_path(&root_dir);
+        let canonical_target = canonical_or_normalized_path(&logical_target);
+
+        if root_dir.exists() && has_symlink_in_relative_chain(&root_dir, &entry.path) {
             log::warn!(
                 "[Sync] Skipping extra path containing symlink: {} / {}",
                 entry.root.as_str(),
@@ -2170,9 +2307,6 @@ fn zip_extra_paths_with_rules(
             );
             continue;
         }
-
-        let canonical_root = canonical_or_normalized_path(&root_dir);
-        let canonical_target = canonical_or_normalized_path(&target);
         if !path_is_within_root(&canonical_target, &canonical_root) {
             log::warn!(
                 "[Sync] Skipping extra path escaping root: {} / {}",
@@ -2192,6 +2326,55 @@ fn zip_extra_paths_with_rules(
             );
             continue;
         }
+
+        let locally_disabled = is_entry_locally_disabled(disabled_map, entry.root, &entry.path);
+        let (source_path, source_canonical_root) = if locally_disabled {
+            let Some(stash_base) = stash_base_dir else {
+                continue;
+            };
+            let stash_root = stash_base.join(entry.root.as_str());
+            if !stash_root.exists() {
+                continue;
+            }
+            if has_symlink_in_relative_chain(&stash_root, &entry.path) {
+                log::warn!(
+                    "[Sync] Skipping stashed extra path containing symlink: {} / {}",
+                    entry.root.as_str(),
+                    entry.path
+                );
+                continue;
+            }
+            (
+                join_relative_path(&stash_root, &entry.path),
+                canonical_or_normalized_path(&stash_root),
+            )
+        } else {
+            if !root_dir.exists() {
+                continue;
+            }
+            (logical_target.clone(), canonical_root)
+        };
+
+        let Ok(metadata) = fs::symlink_metadata(&source_path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            log::warn!(
+                "[Sync] Skipping symlink extra path: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            );
+            continue;
+        }
+        let source_canonical_target = canonical_or_normalized_path(&source_path);
+        if !path_is_within_root(&source_canonical_target, &source_canonical_root) {
+            log::warn!(
+                "[Sync] Skipping extra path escaping source root: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            );
+            continue;
+        }
         if !metadata.is_dir() && !metadata.is_file() {
             continue;
         }
@@ -2202,9 +2385,11 @@ fn zip_extra_paths_with_rules(
         }
         plans.push(PlannedZipEntry {
             entry,
-            canonical_root,
+            source_canonical_root,
+            source_canonical_target,
             canonical_target,
-            target,
+            logical_target,
+            source_path,
             is_dir: metadata.is_dir(),
         });
     }
@@ -2237,10 +2422,10 @@ fn zip_extra_paths_with_rules(
 
         if plan.is_dir {
             if plan.entry.json_filter.is_some() {
-                return Err(json_filter_directory_error(&plan.target));
+                return Err(json_filter_directory_error(&plan.logical_target));
             }
             let mut visited = HashSet::new();
-            mark_visited_dir(&plan.canonical_target, &mut visited)?;
+            mark_visited_dir(&plan.source_canonical_target, &mut visited)?;
             state.record_entry()?;
             writer
                 .add_directory(format!("{archive_prefix}/"), options)
@@ -2252,8 +2437,9 @@ fn zip_extra_paths_with_rules(
                     )
                 })?;
             zip_extra_dir_recursive(
-                &plan.canonical_root,
-                &plan.canonical_target,
+                &plan.source_canonical_root,
+                &plan.source_canonical_target,
+                &plan.logical_target,
                 &archive_prefix,
                 &mut writer,
                 options,
@@ -2263,7 +2449,7 @@ fn zip_extra_paths_with_rules(
             )?;
         } else {
             write_regular_file_to_zip(
-                &plan.target,
+                &plan.source_path,
                 &plan.canonical_target,
                 &archive_prefix,
                 &mut writer,
@@ -2314,9 +2500,11 @@ impl ZipBudgetState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn zip_extra_dir_recursive(
     canonical_root: &Path,
     current_dir: &Path,
+    logical_dir: &Path,
     archive_prefix: &str,
     writer: &mut zip::ZipWriter<fs::File>,
     options: SimpleFileOptions,
@@ -2391,9 +2579,11 @@ fn zip_extra_dir_recursive(
                         e,
                     )
                 })?;
+            let logical_child = logical_dir.join(&name);
             zip_extra_dir_recursive(
                 canonical_root,
                 &canonical_child,
+                &logical_child,
                 &entry_archive_path,
                 writer,
                 options,
@@ -2402,10 +2592,10 @@ fn zip_extra_dir_recursive(
                 managed_configs,
             )?;
         } else if file_type.is_file() {
-            let canonical_file = canonical_or_normalized_path(&path);
+            let canonical_logical_file = canonical_or_normalized_path(&logical_dir.join(&name));
             write_regular_file_to_zip(
                 &path,
-                &canonical_file,
+                &canonical_logical_file,
                 &entry_archive_path,
                 writer,
                 options,
@@ -2838,9 +3028,10 @@ struct PlannedApplyEntry<'a> {
     source: PathBuf,
     target: PathBuf,
     canonical_target: PathBuf,
+    locally_disabled: bool,
 }
 
-/// 按已校验的路径列表将暂存归档原子还原到本地应用目录。
+/// 按已校验的路径列表将暂存归档原子还原到本地应用目录（本机停用项仅更新至 `extra-stash`）。
 ///
 /// 仅还原 `enabled == true` 且归档中实际存在的项；未启用或归档中不存在的项保持本机原状。
 /// 在接触本机任何文件前完成根目录解析、符号链接链和跨根物理路径重叠预检；
@@ -2851,12 +3042,16 @@ pub(crate) fn apply_staged_extra_paths(
 ) -> Result<ExtraPathsBackup, AppError> {
     let managed_skills_dirs = collect_managed_skills_dirs();
     let managed_configs = collect_managed_config_rules();
-    apply_staged_extra_paths_with_rules(
+    let disabled_map = crate::settings::disabled_sync_extra_paths();
+    let stash_base = get_extra_stash_base_dir();
+    apply_staged_extra_paths_with_local_state(
         staged,
         entries,
         |root| root.resolve_dir(),
         &managed_skills_dirs,
         &managed_configs,
+        &disabled_map,
+        Some(&stash_base),
     )
 }
 
@@ -2870,12 +3065,33 @@ fn apply_staged_extra_paths_with_roots(
     apply_staged_extra_paths_with_rules(staged, entries, resolve_root, managed_skills_dirs, &[])
 }
 
+#[cfg(test)]
 fn apply_staged_extra_paths_with_rules(
+    staged: &StagedExtraArchive,
+    entries: &[SyncExtraPathEntry],
+    resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_skills_dirs: &[PathBuf],
+    managed_configs: &[ManagedConfigRule],
+) -> Result<ExtraPathsBackup, AppError> {
+    apply_staged_extra_paths_with_local_state(
+        staged,
+        entries,
+        resolve_root,
+        managed_skills_dirs,
+        managed_configs,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+fn apply_staged_extra_paths_with_local_state(
     staged: &StagedExtraArchive,
     entries: &[SyncExtraPathEntry],
     mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
     managed_skills_dirs: &[PathBuf],
     managed_configs: &[ManagedConfigRule],
+    disabled_map: &BTreeMap<String, Vec<String>>,
+    stash_base_dir: Option<&Path>,
 ) -> Result<ExtraPathsBackup, AppError> {
     let canonical_skills_dirs: Vec<PathBuf> = managed_skills_dirs
         .iter()
@@ -2893,8 +3109,11 @@ fn apply_staged_extra_paths_with_rules(
         let root_dir =
             resolve_root(entry.root).map_err(|err| resolve_root_dir_error(entry.root, err))?;
         let target = join_relative_path(&root_dir, &entry.path);
+        let locally_disabled = is_entry_locally_disabled(disabled_map, entry.root, &entry.path);
 
-        if has_symlink_in_relative_chain(&root_dir, &entry.path) {
+        if (!locally_disabled || root_dir.exists())
+            && has_symlink_in_relative_chain(&root_dir, &entry.path)
+        {
             return Err(localized(
                 "sync.extra_paths.target_symlink",
                 format!(
@@ -2934,6 +3153,7 @@ fn apply_staged_extra_paths_with_rules(
             source,
             target,
             canonical_target,
+            locally_disabled,
         });
     }
 
@@ -2942,13 +3162,48 @@ fn apply_staged_extra_paths_with_rules(
     };
 
     for plan in plans {
-        match replace_single_target(
-            &plan.source,
-            &plan.target,
-            &plan.canonical_target,
-            &normalized_configs,
-            plan.entry.json_filter.as_ref(),
-        ) {
+        let result = if plan.locally_disabled {
+            let Some(stash_base) = stash_base_dir else {
+                continue;
+            };
+            let stash_root = stash_base.join(plan.entry.root.as_str());
+            if stash_root.exists() && has_symlink_in_relative_chain(&stash_root, &plan.entry.path) {
+                return Err(rollback_and_wrap_error(
+                    backup,
+                    localized(
+                        "sync.extra_paths.target_symlink",
+                        format!(
+                            "暂存区路径或其父目录包含符号链接，已拒绝覆盖: {} / {}",
+                            plan.entry.root.as_str(),
+                            plan.entry.path
+                        ),
+                        format!(
+                            "Refusing to overwrite symlinked stash target or parent: {} / {}",
+                            plan.entry.root.as_str(),
+                            plan.entry.path
+                        ),
+                    ),
+                ));
+            }
+            let stash_target = join_relative_path(&stash_root, &plan.entry.path);
+            apply_source_to_stash_target(
+                &plan.source,
+                &stash_target,
+                &plan.target,
+                &plan.canonical_target,
+                &normalized_configs,
+                plan.entry.json_filter.as_ref(),
+            )
+        } else {
+            replace_single_target(
+                &plan.source,
+                &plan.target,
+                &plan.canonical_target,
+                &normalized_configs,
+                plan.entry.json_filter.as_ref(),
+            )
+        };
+        match result {
             Ok(Some(applied)) => backup.targets.push(applied),
             Ok(None) => {}
             Err(err) => return Err(rollback_and_wrap_error(backup, err)),
@@ -3365,7 +3620,976 @@ fn copy_dir_preserving_files(
             }
         }
     }
+    preserve_unlisted_live_managed_files(dest, live_target_dir, managed_configs)?;
     Ok(())
+}
+
+fn preserve_unlisted_live_managed_files(
+    dest: &Path,
+    live_target_dir: &Path,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<(), AppError> {
+    let canonical_live_dir = canonical_or_normalized_path(live_target_dir);
+    let has_nested_rule = managed_configs
+        .iter()
+        .any(|rule| path_is_within_root(&rule.path, &canonical_live_dir));
+    if !has_nested_rule {
+        return Ok(());
+    }
+    let Ok(live_meta) = fs::symlink_metadata(live_target_dir) else {
+        return Ok(());
+    };
+    if live_meta.file_type().is_symlink() || !live_meta.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(live_target_dir).map_err(|e| AppError::io(live_target_dir, e))? {
+        let entry = entry.map_err(|e| AppError::io(live_target_dir, e))?;
+        let live_child = entry.path();
+        let dest_child = dest.join(entry.file_name());
+        let meta = fs::symlink_metadata(&live_child).map_err(|e| AppError::io(&live_child, e))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            preserve_unlisted_live_managed_files(&dest_child, &live_child, managed_configs)?;
+        } else if meta.is_file() && !dest_child.exists() {
+            let canonical_child = canonical_or_normalized_path(&live_child);
+            if let Some(kind) = find_managed_config_kind(&canonical_child, managed_configs) {
+                let raw = fs::read(&live_child).map_err(|e| AppError::io(&live_child, e))?;
+                let empty_remote = empty_remote_bytes_for_config(&live_child, Some(kind))?;
+                let kept_bytes =
+                    merge_managed_config_bytes(kind, &live_child, Some(&raw), empty_remote)?;
+                if let Some(parent) = dest_child.parent() {
+                    fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+                }
+                write_managed_config_staged(&dest_child, &kept_bytes, Some(&meta))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ─── 本机生效开关与 extra-stash 原子搬运 ───────────────────────
+
+fn empty_remote_bytes_for_config(
+    path: &Path,
+    managed_kind: Option<ManagedConfigKind>,
+) -> Result<&'static [u8], AppError> {
+    let format = resolve_config_format(path, managed_kind).ok_or_else(|| {
+        json_config_shape_error(
+            path,
+            managed_kind.is_some(),
+            "该文件类型不支持字段筛选",
+            "field filtering is not supported for this file format",
+        )
+    })?;
+    Ok(match format {
+        SyncExtraConfigFormat::Json | SyncExtraConfigFormat::Jsonc => b"{}\n",
+        SyncExtraConfigFormat::Toml
+        | SyncExtraConfigFormat::Dotenv
+        | SyncExtraConfigFormat::Yaml => b"",
+    })
+}
+
+fn config_bytes_has_any_keys(
+    path: &Path,
+    managed_kind: Option<ManagedConfigKind>,
+    raw: &[u8],
+) -> bool {
+    let Some(format) = resolve_config_format(path, managed_kind) else {
+        return has_non_whitespace_bytes(Some(raw));
+    };
+    match format {
+        SyncExtraConfigFormat::Json => patch_json::parse(path, Some(raw))
+            .ok()
+            .and_then(|(v, _)| v.as_object().map(|obj| !obj.is_empty()))
+            .unwrap_or(false),
+        SyncExtraConfigFormat::Jsonc => {
+            has_non_whitespace_bytes(Some(raw))
+                && parse_jsonc_bytes(path, raw, managed_kind.is_some())
+                    .ok()
+                    .and_then(|doc| doc.value().as_object().map(|obj| !obj.is_empty()))
+                    .unwrap_or(false)
+        }
+        SyncExtraConfigFormat::Toml => {
+            has_non_whitespace_bytes(Some(raw))
+                && patch_toml::parse(path, Some(raw))
+                    .ok()
+                    .is_some_and(|doc| !doc.as_table().is_empty())
+        }
+        SyncExtraConfigFormat::Dotenv => std::str::from_utf8(raw).ok().is_some_and(|text| {
+            let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+            split_dotenv_lines(clean)
+                .iter()
+                .any(|line| parse_dotenv_key_and_value(line).is_some())
+        }),
+        SyncExtraConfigFormat::Yaml => std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| {
+                let clean = text
+                    .strip_prefix('\u{feff}')
+                    .unwrap_or(text)
+                    .replace("\r\n", "\n");
+                parse_yaml_top_mapping_with_flag(path, &clean, managed_kind.is_some()).ok()
+            })
+            .is_some_and(|map| !map.is_empty()),
+    }
+}
+
+fn stage_install_prepared_target(
+    target: &Path,
+    populate: impl FnOnce(&Path) -> Result<(), AppError>,
+) -> Result<AppliedTargetBackup, AppError> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(localized(
+                "sync.extra_paths.target_symlink",
+                format!("目标路径是符号链接，已拒绝覆盖: {}", target.display()),
+                format!(
+                    "Target path is a symlink, refusing to overwrite: {}",
+                    target.display()
+                ),
+            ));
+        }
+    }
+    let parent = target.parent().ok_or_else(|| {
+        AppError::io(
+            target,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Extra sync target has no parent directory",
+            ),
+        )
+    })?;
+    let created_parents = create_missing_parents(parent)?;
+
+    let transaction = Builder::new()
+        .prefix(".extra-restore-")
+        .tempdir_in(parent)
+        .map_err(|e| AppError::io(parent, e))?;
+    let staged_new = transaction.path().join("new");
+    let previous_path = transaction.path().join("previous");
+
+    if let Err(err) = populate(&staged_new) {
+        drop(transaction);
+        remove_empty_created_parents(&created_parents);
+        return Err(err);
+    }
+
+    let transaction_dir = transaction.keep();
+    let had_live = fs::symlink_metadata(target).is_ok();
+
+    if had_live {
+        if is_link(target) {
+            let _ = fs::remove_dir_all(&transaction_dir);
+            return Err(localized(
+                "sync.extra_paths.target_symlink",
+                format!("目标路径是符号链接，已拒绝覆盖: {}", target.display()),
+                format!(
+                    "Target path is a symlink, refusing to overwrite: {}",
+                    target.display()
+                ),
+            ));
+        }
+        if let Err(error) = rename_with_lock_retry(target, &previous_path) {
+            let _ = fs::remove_dir_all(&transaction_dir);
+            return Err(io_context_localized(
+                "sync.extra_paths.rename_failed",
+                format!("备份现有路径失败（{}）", target.display()),
+                format!("Failed to move existing path aside ({})", target.display()),
+                error,
+            ));
+        }
+    }
+
+    if let Err(error) = rename_with_lock_retry(&staged_new, target) {
+        let install_err = io_context_localized(
+            "sync.extra_paths.rename_failed",
+            format!("替换路径失败（{}）", target.display()),
+            format!("Failed to replace path ({})", target.display()),
+            error,
+        );
+        if had_live {
+            if let Err(rollback_io) = rename_with_lock_retry(&previous_path, target) {
+                return Err(localized(
+                    "sync.extra_paths.replace_and_rollback_failed",
+                    format!(
+                        "替换 {} 失败: {install_err}; 回滚失败: {rollback_io}; 原始副本保留在 {}",
+                        target.display(),
+                        previous_path.display()
+                    ),
+                    format!(
+                        "Replacing {} failed: {install_err}; rollback failed: {rollback_io}; original copy retained at {}",
+                        target.display(),
+                        previous_path.display()
+                    ),
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&transaction_dir);
+        if !had_live {
+            remove_empty_created_parents(&created_parents);
+        }
+        return Err(install_err);
+    }
+
+    Ok(AppliedTargetBackup {
+        target: target.to_path_buf(),
+        transaction_dir,
+        previous_path,
+        had_live,
+        created_parents,
+    })
+}
+
+fn stage_remove_target(target: &Path) -> Result<Option<AppliedTargetBackup>, AppError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(localized(
+                    "sync.extra_paths.target_symlink",
+                    format!("目标路径是符号链接，已拒绝移除: {}", target.display()),
+                    format!(
+                        "Target path is a symlink, refusing to remove: {}",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppError::io(target, err)),
+    }
+
+    let parent = target.parent().ok_or_else(|| {
+        AppError::io(
+            target,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Extra sync target has no parent directory",
+            ),
+        )
+    })?;
+    let transaction = Builder::new()
+        .prefix(".extra-restore-")
+        .tempdir_in(parent)
+        .map_err(|e| AppError::io(parent, e))?;
+    let previous_path = transaction.path().join("previous");
+    let transaction_dir = transaction.keep();
+
+    if let Err(error) = rename_with_lock_retry(target, &previous_path) {
+        let _ = fs::remove_dir_all(&transaction_dir);
+        return Err(io_context_localized(
+            "sync.extra_paths.rename_failed",
+            format!("移出路径失败（{}）", target.display()),
+            format!("Failed to move path aside ({})", target.display()),
+            error,
+        ));
+    }
+
+    Ok(Some(AppliedTargetBackup {
+        target: target.to_path_buf(),
+        transaction_dir,
+        previous_path,
+        had_live: true,
+        created_parents: Vec::new(),
+    }))
+}
+
+fn copy_dir_stripping_for_stash(
+    src: &Path,
+    dest: &Path,
+    logical_live_dir: &Path,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<(), AppError> {
+    fs::create_dir_all(dest).map_err(|e| AppError::io(dest, e))?;
+    for entry in fs::read_dir(src).map_err(|e| AppError::io(src, e))? {
+        let entry = entry.map_err(|e| AppError::io(src, e))?;
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(meta) => meta,
+            Err(err) => return Err(AppError::io(&src_path, err)),
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_safe_archive_segment(name_str) {
+            continue;
+        }
+        let dest_path = dest.join(&file_name);
+        let logical_child = logical_live_dir.join(&file_name);
+        if meta.is_dir() {
+            copy_dir_stripping_for_stash(&src_path, &dest_path, &logical_child, managed_configs)?;
+        } else if meta.is_file() {
+            let canonical_logical = canonical_or_normalized_path(&logical_child);
+            if let Some(kind) = find_managed_config_kind(&canonical_logical, managed_configs) {
+                let raw = fs::read(&src_path).map_err(|e| AppError::io(&src_path, e))?;
+                let stripped = strip_file_bytes(Some(kind), None, &logical_child, &raw)?;
+                write_managed_config_staged(&dest_path, &stripped, Some(&meta))?;
+            } else {
+                fs::copy(&src_path, &dest_path).map_err(|e| AppError::io(&dest_path, e))?;
+                #[cfg(unix)]
+                {
+                    fs::set_permissions(&dest_path, meta.permissions())
+                        .map_err(|e| AppError::io(&dest_path, e))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_existing_nested_managed_config(
+    live_dir: &Path,
+    managed_configs: &[ManagedConfigRule],
+) -> bool {
+    let canonical_dir = canonical_or_normalized_path(live_dir);
+    let candidate_rules: Vec<&ManagedConfigRule> = managed_configs
+        .iter()
+        .filter(|rule| {
+            path_is_within_root(&rule.path, &canonical_dir)
+                && !paths_equal(&rule.path, &canonical_dir)
+        })
+        .collect();
+    if candidate_rules.is_empty() {
+        return false;
+    }
+    fn walk(dir: &Path, rules: &[&ManagedConfigRule]) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if walk(&child, rules) {
+                    return true;
+                }
+            } else if meta.is_file() {
+                let canonical_child = canonical_or_normalized_path(&child);
+                if rules
+                    .iter()
+                    .any(|rule| paths_equal(&canonical_child, &rule.path))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    walk(live_dir, &candidate_rules)
+}
+
+fn build_cleaned_live_dir_keeping_managed_only(
+    live_dir: &Path,
+    dest_dir: &Path,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<bool, AppError> {
+    let mut kept_any = false;
+    for entry in fs::read_dir(live_dir).map_err(|e| AppError::io(live_dir, e))? {
+        let entry = entry.map_err(|e| AppError::io(live_dir, e))?;
+        let child = entry.path();
+        let meta = fs::symlink_metadata(&child).map_err(|e| AppError::io(&child, e))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dest_child = dest_dir.join(entry.file_name());
+        if meta.is_dir() {
+            if build_cleaned_live_dir_keeping_managed_only(&child, &dest_child, managed_configs)? {
+                kept_any = true;
+            }
+        } else if meta.is_file() {
+            let canonical_child = canonical_or_normalized_path(&child);
+            if let Some(kind) = find_managed_config_kind(&canonical_child, managed_configs) {
+                fs::create_dir_all(dest_dir).map_err(|e| AppError::io(dest_dir, e))?;
+                let raw = fs::read(&child).map_err(|e| AppError::io(&child, e))?;
+                let empty_remote = empty_remote_bytes_for_config(&child, Some(kind))?;
+                let cleaned = merge_file_bytes(Some(kind), None, &child, Some(&raw), empty_remote)?;
+                write_managed_config_staged(&dest_child, &cleaned, Some(&meta))?;
+                kept_any = true;
+            }
+        }
+    }
+    Ok(kept_any)
+}
+
+fn apply_source_to_stash_target(
+    source: &Path,
+    stash_target: &Path,
+    logical_target: &Path,
+    canonical_logical_target: &Path,
+    managed_configs: &[ManagedConfigRule],
+    json_filter: Option<&SyncExtraJsonFilter>,
+) -> Result<Option<AppliedTargetBackup>, AppError> {
+    let source_meta = fs::symlink_metadata(source).map_err(|e| AppError::io(source, e))?;
+    if source_meta.is_dir() && json_filter.is_some() {
+        return Err(json_filter_directory_error(logical_target));
+    }
+
+    if source_meta.is_file() {
+        let managed_kind = find_managed_config_kind(canonical_logical_target, managed_configs);
+        if managed_kind.is_some() || json_filter.is_some() {
+            let raw_remote = fs::read(source).map_err(|e| AppError::io(source, e))?;
+            let stripped =
+                strip_file_bytes(managed_kind, json_filter, logical_target, &raw_remote)?;
+            if let Ok(existing_stash) = fs::read(stash_target) {
+                if existing_stash == stripped {
+                    return Ok(None);
+                }
+            }
+            let existing_meta = fs::symlink_metadata(stash_target).ok();
+            return stage_install_prepared_target(stash_target, |staged_new| {
+                write_managed_config_staged(staged_new, &stripped, existing_meta.as_ref())
+            })
+            .map(Some);
+        }
+
+        if let Ok(stash_meta) = fs::symlink_metadata(stash_target) {
+            if !stash_meta.file_type().is_symlink()
+                && files_are_identical(source, &source_meta, stash_target, &stash_meta)
+            {
+                return Ok(None);
+            }
+        }
+        return stage_install_prepared_target(stash_target, |staged_new| {
+            fs::copy(source, staged_new).map_err(|e| AppError::io(staged_new, e))?;
+            #[cfg(unix)]
+            {
+                fs::set_permissions(staged_new, source_meta.permissions())
+                    .map_err(|e| AppError::io(staged_new, e))?;
+            }
+            Ok(())
+        })
+        .map(Some);
+    }
+
+    stage_install_prepared_target(stash_target, |staged_new| {
+        copy_dir_stripping_for_stash(source, staged_new, logical_target, managed_configs)
+    })
+    .map(Some)
+}
+
+fn set_extra_path_local_active_with_rules(
+    entry: &SyncExtraPathEntry,
+    currently_disabled: bool,
+    active: bool,
+    stash_base_dir: &Path,
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_skills_dirs: &[PathBuf],
+    managed_configs: &[ManagedConfigRule],
+) -> Result<(), AppError> {
+    if currently_disabled == !active {
+        return Ok(());
+    }
+
+    let root_dir =
+        resolve_root(entry.root).map_err(|err| resolve_root_dir_error(entry.root, err))?;
+    let target = join_relative_path(&root_dir, &entry.path);
+    let canonical_root = canonical_or_normalized_path(&root_dir);
+    let canonical_target = canonical_or_normalized_path(&target);
+
+    if root_dir.exists() && has_symlink_in_relative_chain(&root_dir, &entry.path) {
+        return Err(localized(
+            "sync.extra_paths.target_symlink",
+            format!(
+                "目标路径或其父目录包含符号链接，无法切换本机生效状态: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            ),
+            format!(
+                "Target path or parent contains a symlink: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            ),
+        ));
+    }
+    if !path_is_within_root(&canonical_target, &canonical_root) {
+        return Err(localized(
+            "sync.extra_paths.browse_escape_root",
+            format!(
+                "路径超出所选根目录范围: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            ),
+            format!(
+                "Path escapes the selected root: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            ),
+        ));
+    }
+
+    let canonical_skills_dirs: Vec<PathBuf> = managed_skills_dirs
+        .iter()
+        .map(|dir| canonical_or_normalized_path(dir))
+        .collect();
+    if canonical_skills_dirs
+        .iter()
+        .any(|skills_dir| paths_overlap(&canonical_target, skills_dir))
+    {
+        return Err(localized(
+            "sync.extra_paths.managed_skills_overlap",
+            format!(
+                "自定义同步路径与 CC Switch 托管的 Skills 目录重叠，请通过 Skills 同步管理（{} / {}）",
+                entry.root.as_str(),
+                entry.path
+            ),
+            format!(
+                "Custom sync path overlaps a CC Switch managed Skills directory; manage it via Skills sync instead ({} / {})",
+                entry.root.as_str(),
+                entry.path
+            ),
+        ));
+    }
+
+    let stash_root = stash_base_dir.join(entry.root.as_str());
+    if stash_root.exists() && has_symlink_in_relative_chain(&stash_root, &entry.path) {
+        return Err(localized(
+            "sync.extra_paths.target_symlink",
+            format!(
+                "暂存区路径或其父目录包含符号链接: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            ),
+            format!(
+                "Stash path or parent contains a symlink: {} / {}",
+                entry.root.as_str(),
+                entry.path
+            ),
+        ));
+    }
+    let stash_target = join_relative_path(&stash_root, &entry.path);
+    let normalized_configs = normalize_managed_config_rules(managed_configs);
+
+    let mut backup = ExtraPathsBackup {
+        targets: Vec::new(),
+    };
+
+    if !active {
+        // 停用：把业务目录中的受管内容原子转入 extra-stash
+        let target_meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(localized(
+                        "sync.extra_paths.target_symlink",
+                        format!("目标路径是符号链接，已拒绝移出: {}", target.display()),
+                        format!(
+                            "Target path is a symlink, refusing to deactivate: {}",
+                            target.display()
+                        ),
+                    ));
+                }
+                meta
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(AppError::io(&target, err)),
+        };
+
+        if target_meta.is_file() {
+            let managed_kind = find_managed_config_kind(&canonical_target, &normalized_configs);
+            if managed_kind.is_some() || entry.json_filter.is_some() {
+                let local_raw = fs::read(&target).map_err(|e| AppError::io(&target, e))?;
+                let stashed_bytes = strip_file_bytes(
+                    managed_kind,
+                    entry.json_filter.as_ref(),
+                    &target,
+                    &local_raw,
+                )?;
+                let empty_remote = empty_remote_bytes_for_config(&target, managed_kind)?;
+                let cleaned_live = merge_file_bytes(
+                    managed_kind,
+                    entry.json_filter.as_ref(),
+                    &target,
+                    Some(&local_raw),
+                    empty_remote,
+                )?;
+
+                let stash_applied = stage_install_prepared_target(&stash_target, |staged_new| {
+                    write_managed_config_staged(staged_new, &stashed_bytes, Some(&target_meta))
+                })?;
+                backup.targets.push(stash_applied);
+
+                if cleaned_live != local_raw {
+                    match stage_install_prepared_target(&target, |staged_new| {
+                        write_managed_config_staged(staged_new, &cleaned_live, Some(&target_meta))
+                    }) {
+                        Ok(live_applied) => backup.targets.push(live_applied),
+                        Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+                    }
+                }
+            } else {
+                let stash_applied = stage_install_prepared_target(&stash_target, |staged_new| {
+                    fs::copy(&target, staged_new).map_err(|e| AppError::io(staged_new, e))?;
+                    #[cfg(unix)]
+                    {
+                        fs::set_permissions(staged_new, target_meta.permissions())
+                            .map_err(|e| AppError::io(staged_new, e))?;
+                    }
+                    Ok(())
+                })?;
+                backup.targets.push(stash_applied);
+
+                match stage_remove_target(&target) {
+                    Ok(Some(removed)) => backup.targets.push(removed),
+                    Ok(None) => {}
+                    Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+                }
+            }
+        } else if target_meta.is_dir() {
+            if entry.json_filter.is_some() {
+                return Err(json_filter_directory_error(&target));
+            }
+            let stash_applied = stage_install_prepared_target(&stash_target, |staged_new| {
+                copy_dir_stripping_for_stash(&target, staged_new, &target, &normalized_configs)
+            })?;
+            backup.targets.push(stash_applied);
+
+            if has_existing_nested_managed_config(&target, &normalized_configs) {
+                let live_result = stage_install_prepared_target(&target, |staged_new| {
+                    fs::create_dir_all(staged_new).map_err(|e| AppError::io(staged_new, e))?;
+                    let _ = build_cleaned_live_dir_keeping_managed_only(
+                        &target,
+                        staged_new,
+                        &normalized_configs,
+                    )?;
+                    Ok(())
+                });
+                match live_result {
+                    Ok(live_applied) => backup.targets.push(live_applied),
+                    Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+                }
+            } else {
+                match stage_remove_target(&target) {
+                    Ok(Some(removed)) => backup.targets.push(removed),
+                    Ok(None) => {}
+                    Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+                }
+            }
+        }
+
+        backup.commit();
+        Ok(())
+    } else {
+        // 启用：把 extra-stash 中的暂存内容原子还原/无损合并回业务目录
+        match fs::symlink_metadata(&stash_target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(localized(
+                        "sync.extra_paths.target_symlink",
+                        format!(
+                            "暂存区路径是符号链接，已拒绝还原: {}",
+                            stash_target.display()
+                        ),
+                        format!(
+                            "Stash path is a symlink, refusing to activate: {}",
+                            stash_target.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(AppError::io(&stash_target, err)),
+        }
+
+        if let Some(live_applied) = replace_single_target(
+            &stash_target,
+            &target,
+            &canonical_target,
+            &normalized_configs,
+            entry.json_filter.as_ref(),
+        )? {
+            backup.targets.push(live_applied);
+        }
+        match stage_remove_target(&stash_target) {
+            Ok(Some(removed)) => backup.targets.push(removed),
+            Ok(None) => {}
+            Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+        }
+        backup.commit();
+        cleanup_empty_stash_ancestors(stash_base_dir, &stash_target);
+        Ok(())
+    }
+}
+
+fn reconcile_disabled_entries_on_save_with_rules(
+    old_entries: &[SyncExtraPathEntry],
+    new_entries: &[SyncExtraPathEntry],
+    disabled_map: &BTreeMap<String, Vec<String>>,
+    stash_base_dir: &Path,
+    mut resolve_root: impl FnMut(SyncExtraRoot) -> Result<PathBuf, AppError>,
+    managed_configs: &[ManagedConfigRule],
+) -> Result<ExtraPathsBackup, AppError> {
+    let normalized_configs = normalize_managed_config_rules(managed_configs);
+    let mut backup = ExtraPathsBackup {
+        targets: Vec::new(),
+    };
+
+    for new_entry in new_entries {
+        if !is_entry_locally_disabled(disabled_map, new_entry.root, &new_entry.path) {
+            continue;
+        }
+        let Some(old_entry) = old_entries.iter().find(|old| {
+            old.root == new_entry.root && old.path.eq_ignore_ascii_case(&new_entry.path)
+        }) else {
+            continue;
+        };
+        if old_entry.json_filter == new_entry.json_filter {
+            continue;
+        }
+
+        let Ok(root_dir) = resolve_root(new_entry.root) else {
+            continue;
+        };
+        let target = join_relative_path(&root_dir, &new_entry.path);
+        let canonical_target = canonical_or_normalized_path(&target);
+        let managed_kind = find_managed_config_kind(&canonical_target, &normalized_configs);
+        let stash_target = stash_entry_path(stash_base_dir, new_entry.root, &new_entry.path);
+
+        let live_meta = match fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Some(meta),
+            _ => None,
+        };
+        let stash_meta = match fs::symlink_metadata(&stash_target) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Some(meta),
+            _ => None,
+        };
+        if live_meta.is_none() && stash_meta.is_none() {
+            continue;
+        }
+
+        let live_raw = match &live_meta {
+            Some(_) => match fs::read(&target) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => return Err(rollback_and_wrap_error(backup, AppError::io(&target, e))),
+            },
+            None => None,
+        };
+        let stash_raw = match &stash_meta {
+            Some(_) => match fs::read(&stash_target) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    return Err(rollback_and_wrap_error(
+                        backup,
+                        AppError::io(&stash_target, e),
+                    ))
+                }
+            },
+            None => None,
+        };
+
+        let combined_res = match (&live_raw, &stash_raw) {
+            (Some(live), Some(stash)) => merge_file_bytes(
+                managed_kind,
+                old_entry.json_filter.as_ref(),
+                &target,
+                Some(live),
+                stash,
+            ),
+            (Some(live), None) => Ok(live.clone()),
+            (None, Some(stash)) => Ok(stash.clone()),
+            (None, None) => unreachable!(),
+        };
+        let combined = match combined_res {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+        };
+
+        if managed_kind.is_none() && new_entry.json_filter.is_none() {
+            let ref_meta = live_meta.as_ref().or(stash_meta.as_ref());
+            match stage_install_prepared_target(&stash_target, |staged_new| {
+                write_managed_config_staged(staged_new, &combined, ref_meta)
+            }) {
+                Ok(applied) => backup.targets.push(applied),
+                Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+            }
+            if live_meta.is_some() {
+                match stage_remove_target(&target) {
+                    Ok(Some(removed)) => backup.targets.push(removed),
+                    Ok(None) => {}
+                    Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+                }
+            }
+        } else {
+            let new_stash = match strip_file_bytes(
+                managed_kind,
+                new_entry.json_filter.as_ref(),
+                &target,
+                &combined,
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+            };
+            let empty_remote = match empty_remote_bytes_for_config(&target, managed_kind) {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+            };
+            let new_live = match merge_file_bytes(
+                managed_kind,
+                new_entry.json_filter.as_ref(),
+                &target,
+                Some(&combined),
+                empty_remote,
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+            };
+
+            let ref_meta = stash_meta.as_ref().or(live_meta.as_ref());
+            match stage_install_prepared_target(&stash_target, |staged_new| {
+                write_managed_config_staged(staged_new, &new_stash, ref_meta)
+            }) {
+                Ok(applied) => backup.targets.push(applied),
+                Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+            }
+
+            let should_write_live =
+                live_meta.is_some() || config_bytes_has_any_keys(&target, managed_kind, &new_live);
+            if should_write_live && live_raw.as_deref() != Some(new_live.as_slice()) {
+                match stage_install_prepared_target(&target, |staged_new| {
+                    write_managed_config_staged(staged_new, &new_live, live_meta.as_ref())
+                }) {
+                    Ok(applied) => backup.targets.push(applied),
+                    Err(err) => return Err(rollback_and_wrap_error(backup, err)),
+                }
+            }
+        }
+    }
+
+    Ok(backup)
+}
+
+/// 切换单条自定义同步路径在当前设备上的生效状态（写入业务磁盘/配置 vs 移入 `extra-stash`）。
+pub fn set_sync_extra_path_local_active(
+    db: &crate::database::Database,
+    root: SyncExtraRoot,
+    raw_path: &str,
+    active: bool,
+) -> Result<BTreeMap<String, Vec<String>>, AppError> {
+    let _state_guard = extra_paths_state_write_guard();
+    let norm_path = normalize_and_validate_relative_path(raw_path)?;
+    let entries = normalize_and_validate_extra_paths(db.get_sync_extra_paths()?)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|item| item.root == root && item.path.eq_ignore_ascii_case(&norm_path))
+    else {
+        return Err(localized(
+            "sync.extra_paths.not_found",
+            format!("未找到该自定义同步路径: {} / {norm_path}", root.as_str()),
+            format!(
+                "Custom sync path not found: {} / {norm_path}",
+                root.as_str()
+            ),
+        ));
+    };
+
+    let currently_disabled =
+        crate::settings::is_sync_extra_path_locally_disabled(entry.root.as_str(), &entry.path);
+    let stash_base = get_extra_stash_base_dir();
+    let managed_skills_dirs = collect_managed_skills_dirs();
+    let managed_configs = collect_managed_config_rules();
+
+    set_extra_path_local_active_with_rules(
+        entry,
+        currently_disabled,
+        active,
+        &stash_base,
+        |r| r.resolve_dir(),
+        &managed_skills_dirs,
+        &managed_configs,
+    )?;
+
+    crate::settings::set_sync_extra_path_locally_disabled(entry.root.as_str(), &entry.path, !active)
+}
+
+/// 保存自定义同步路径列表，并同步协调本机停用项的字段筛选变更与孤儿暂存清理。
+pub fn save_sync_extra_paths_and_reconcile_local_state(
+    db: &crate::database::Database,
+    entries: Vec<SyncExtraPathEntry>,
+) -> Result<Vec<SyncExtraPathEntry>, AppError> {
+    let _state_guard = extra_paths_state_write_guard();
+    let old_entries = db
+        .get_sync_extra_paths()
+        .and_then(normalize_and_validate_extra_paths)
+        .unwrap_or_default();
+    let normalized_next = normalize_and_validate_extra_paths(entries)?;
+    validate_no_resolved_path_overlaps(&normalized_next)?;
+    validate_no_managed_skills_overlap(&normalized_next)?;
+
+    let disabled_map = crate::settings::disabled_sync_extra_paths();
+    let stash_base = get_extra_stash_base_dir();
+    let managed_configs = collect_managed_config_rules();
+
+    let reconcile_backup = reconcile_disabled_entries_on_save_with_rules(
+        &old_entries,
+        &normalized_next,
+        &disabled_map,
+        &stash_base,
+        |r| r.resolve_dir(),
+        &managed_configs,
+    )?;
+
+    let saved = match db.set_sync_extra_paths(normalized_next) {
+        Ok(saved) => saved,
+        Err(err) => return Err(rollback_and_wrap_error(reconcile_backup, err)),
+    };
+
+    reconcile_backup.commit();
+    prune_orphan_disabled_sync_extra_paths(&saved);
+    Ok(saved)
+}
+
+/// 清理已从 `sync_extra_paths` 列表中删除的本机停用标记与对应 `extra-stash` 暂存文件。
+pub(crate) fn prune_orphan_disabled_sync_extra_paths(entries: &[SyncExtraPathEntry]) {
+    let current_disabled = crate::settings::disabled_sync_extra_paths();
+    if current_disabled.is_empty() {
+        return;
+    }
+    let stash_base = get_extra_stash_base_dir();
+    for (root_str, paths) in &current_disabled {
+        for disabled_path in paths {
+            let still_exists = entries.iter().any(|entry| {
+                entry.root.as_str() == root_str.as_str()
+                    && entry.path.eq_ignore_ascii_case(disabled_path)
+            });
+            if still_exists {
+                continue;
+            }
+            if let (Some(root_enum), Ok(norm_path)) = (
+                SyncExtraRoot::from_str_id(root_str),
+                normalize_and_validate_relative_path(disabled_path),
+            ) {
+                let stash_target = stash_entry_path(&stash_base, root_enum, &norm_path);
+                if let Ok(meta) = fs::symlink_metadata(&stash_target) {
+                    if !meta.file_type().is_symlink() {
+                        if meta.is_dir() {
+                            let _ = fs::remove_dir_all(&stash_target);
+                        } else {
+                            let _ = fs::remove_file(&stash_target);
+                        }
+                        cleanup_empty_stash_ancestors(&stash_base, &stash_target);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(err) =
+        crate::settings::retain_disabled_sync_extra_paths(|root_str, disabled_path| {
+            entries.iter().any(|entry| {
+                entry.root.as_str() == root_str && entry.path.eq_ignore_ascii_case(disabled_path)
+            })
+        })
+    {
+        log::warn!("[Sync] Failed to prune orphan disabled custom sync paths: {err}");
+    }
 }
 
 // ─── 受控配置文件剥离与分域合并 ───────────────────────────────
@@ -10931,5 +12155,543 @@ shared = { trust_level = "untrusted", local_note = "dst-note" }
             )),
             Some(SyncExtraBrowseManagedHint::BuiltinConfig)
         );
+    }
+
+    #[test]
+    fn local_active_toggles_whole_files_and_dirs_and_preserves_nested_managed_configs() {
+        let tmp = tempdir().unwrap();
+        let claude_dir = tmp.path().join(".claude");
+        let step_dir = tmp.path().join(".stepcode");
+        let stash_dir = tmp.path().join("extra-stash");
+        fs::create_dir_all(claude_dir.join("hooks")).unwrap();
+        fs::create_dir_all(step_dir.join("agent")).unwrap();
+
+        fs::write(claude_dir.join("statusline.exe"), b"binary-statusline").unwrap();
+        fs::write(
+            claude_dir.join("hooks").join("guard.sh"),
+            "#!/bin/sh\necho ok\n",
+        )
+        .unwrap();
+        fs::write(step_dir.join("agent").join("AGENTS.md"), "# Team Rules\n").unwrap();
+        fs::write(
+            step_dir.join("agent").join("models.json"),
+            "{\n  // local models comment\n  \"providers\": { \"local\": { \"apiKey\": \"sk-1\" } },\n  \"customNote\": \"stashed-note\"\n}\n",
+        )
+        .unwrap();
+
+        let rules = vec![ManagedConfigRule {
+            path: step_dir.join("agent").join("models.json"),
+            kind: ManagedConfigKind::StepCodeModelsJson,
+        }];
+        let resolve = |root: SyncExtraRoot| match root {
+            SyncExtraRoot::Claude => Ok(claude_dir.clone()),
+            SyncExtraRoot::Stepcode => Ok(step_dir.clone()),
+            _ => unreachable!(),
+        };
+
+        let exe_entry = entry(SyncExtraRoot::Claude, "statusline.exe", true);
+        let hooks_entry = entry(SyncExtraRoot::Claude, "hooks", true);
+        let agent_entry = entry(SyncExtraRoot::Stepcode, "agent", true);
+
+        // 停用整文件与整目录：业务目录消失，暂存区落盘
+        set_extra_path_local_active_with_rules(
+            &exe_entry,
+            false,
+            false,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+        assert!(!claude_dir.join("statusline.exe").exists());
+        assert_eq!(
+            fs::read(stash_dir.join("claude").join("statusline.exe")).unwrap(),
+            b"binary-statusline"
+        );
+
+        set_extra_path_local_active_with_rules(
+            &hooks_entry,
+            false,
+            false,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+        assert!(!claude_dir.join("hooks").exists());
+        assert_eq!(
+            fs::read_to_string(stash_dir.join("claude").join("hooks").join("guard.sh")).unwrap(),
+            "#!/bin/sh\necho ok\n"
+        );
+
+        // 停用含嵌套托管配置文件的目录：非托管文件移出，托管文件保留本机托管字段并剥离用户字段进暂存区
+        set_extra_path_local_active_with_rules(
+            &agent_entry,
+            false,
+            false,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+        assert!(!step_dir.join("agent").join("AGENTS.md").exists());
+        let live_models_while_off =
+            fs::read_to_string(step_dir.join("agent").join("models.json")).unwrap();
+        assert!(live_models_while_off.contains("// local models comment"));
+        assert!(live_models_while_off.contains("\"sk-1\""));
+        assert!(!live_models_while_off.contains("customNote"));
+
+        let stashed_models =
+            fs::read_to_string(stash_dir.join("stepcode").join("agent").join("models.json"))
+                .unwrap();
+        assert!(!stashed_models.contains("providers"));
+        assert!(stashed_models.contains("\"customNote\": \"stashed-note\""));
+
+        // 停用期间本机切换了供应商
+        fs::write(
+            step_dir.join("agent").join("models.json"),
+            "{\n  // local models comment\n  \"providers\": { \"switched\": { \"apiKey\": \"sk-2\" } }\n}\n",
+        )
+        .unwrap();
+
+        // 重新启用：整文件与目录还原，嵌套托管文件保留停用期间的新供应商并合并回暂存用户字段，空暂存目录被清理
+        for item in [&exe_entry, &hooks_entry, &agent_entry] {
+            set_extra_path_local_active_with_rules(
+                item,
+                true,
+                true,
+                &stash_dir,
+                resolve,
+                &[],
+                &rules,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read(claude_dir.join("statusline.exe")).unwrap(),
+            b"binary-statusline"
+        );
+        assert_eq!(
+            fs::read_to_string(claude_dir.join("hooks").join("guard.sh")).unwrap(),
+            "#!/bin/sh\necho ok\n"
+        );
+        assert_eq!(
+            fs::read_to_string(step_dir.join("agent").join("AGENTS.md")).unwrap(),
+            "# Team Rules\n"
+        );
+        let reactivated_models =
+            fs::read_to_string(step_dir.join("agent").join("models.json")).unwrap();
+        assert!(reactivated_models.contains("// local models comment"));
+        assert!(reactivated_models.contains("\"sk-2\""));
+        assert!(!reactivated_models.contains("\"sk-1\""));
+        assert!(reactivated_models.contains("\"customNote\": \"stashed-note\""));
+        assert!(!stash_dir.exists());
+    }
+
+    #[test]
+    fn local_active_toggles_partial_configs_and_reconciles_filter_changes_while_disabled() {
+        let tmp = tempdir().unwrap();
+        let claude_dir = tmp.path().join(".claude");
+        let codex_dir = tmp.path().join(".codex");
+        let stash_dir = tmp.path().join("extra-stash");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let claude_settings_path = claude_dir.join("settings.json");
+        let codex_config_path = codex_dir.join("config.toml");
+
+        fs::write(
+            &claude_settings_path,
+            "{\n  \"env\": {\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-local\",\n    \"MY_SYNC_VAR\": \"v1\"\n  },\n  \"hooks\": { \"PreToolUse\": [] },\n  \"statusLine\": { \"type\": \"command\" },\n  \"trustedWorkspaces\": [\"D:/work\"]\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            &codex_config_path,
+            "# keep header comment\nmodel = \"gpt-5\"\napproval_policy = \"on-request\" # inline\n",
+        )
+        .unwrap();
+
+        let rules = vec![
+            ManagedConfigRule {
+                path: claude_settings_path.clone(),
+                kind: ManagedConfigKind::ClaudeSettingsJson,
+            },
+            ManagedConfigRule {
+                path: codex_config_path.clone(),
+                kind: ManagedConfigKind::CodexConfigToml,
+            },
+        ];
+        let resolve = |root: SyncExtraRoot| match root {
+            SyncExtraRoot::Claude => Ok(claude_dir.clone()),
+            SyncExtraRoot::Codex => Ok(codex_dir.clone()),
+            _ => unreachable!(),
+        };
+
+        let claude_entry = entry_with_filter(
+            SyncExtraRoot::Claude,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["trustedWorkspaces"]],
+        );
+        let initial_filter = claude_entry.json_filter.clone().unwrap();
+        let codex_entry = entry(SyncExtraRoot::Codex, "config.toml", true);
+
+        set_extra_path_local_active_with_rules(
+            &claude_entry,
+            false,
+            false,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+        set_extra_path_local_active_with_rules(
+            &codex_entry,
+            false,
+            false,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+
+        // 停用后：本机仅保留托管字段与排除字段（含注释），同步字段进入暂存区
+        let live_claude: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
+        assert_eq!(live_claude["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-local");
+        assert!(live_claude["env"].get("MY_SYNC_VAR").is_none());
+        assert!(live_claude.get("hooks").is_none());
+        assert!(live_claude.get("statusLine").is_none());
+        assert_eq!(live_claude["trustedWorkspaces"][0], "D:/work");
+
+        let stashed_claude: Value = serde_json::from_str(
+            &fs::read_to_string(stash_dir.join("claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(stashed_claude["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert_eq!(stashed_claude["env"]["MY_SYNC_VAR"], "v1");
+        assert!(stashed_claude.get("hooks").is_some());
+        assert!(stashed_claude.get("statusLine").is_some());
+        assert!(stashed_claude.get("trustedWorkspaces").is_none());
+
+        let live_codex = fs::read_to_string(&codex_config_path).unwrap();
+        assert!(live_codex.contains("# keep header comment"));
+        assert!(live_codex.contains("model = \"gpt-5\""));
+        assert!(!live_codex.contains("approval_policy"));
+
+        // 停用期间检视字段树：仍可看到本机托管字段 + 本机排除字段 + 暂存区同步字段的完整视图
+        let mut disabled_map = BTreeMap::new();
+        disabled_map.insert("claude".to_string(), vec!["settings.json".to_string()]);
+        disabled_map.insert("codex".to_string(), vec!["config.toml".to_string()]);
+
+        let inspected = inspect_sync_extra_json_fields_with_local_state(
+            SyncExtraRoot::Claude,
+            "settings.json",
+            resolve,
+            &rules,
+            &disabled_map,
+            Some(&stash_dir),
+            Some(&initial_filter),
+        )
+        .unwrap();
+        assert!(inspected.exists);
+        let top_keys: Vec<&str> = inspected.nodes.iter().map(|n| n.key.as_str()).collect();
+        assert!(top_keys.contains(&"env"));
+        assert!(top_keys.contains(&"hooks"));
+        assert!(top_keys.contains(&"statusLine"));
+        assert!(top_keys.contains(&"trustedWorkspaces"));
+
+        // 停用期间修改字段筛选：改为排除 statusLine、不再排除 trustedWorkspaces
+        let next_claude_entry = entry_with_filter(
+            SyncExtraRoot::Claude,
+            "settings.json",
+            true,
+            SyncExtraJsonFilterMode::Exclude,
+            &[&["statusLine"]],
+        );
+        let reconcile_backup = reconcile_disabled_entries_on_save_with_rules(
+            std::slice::from_ref(&claude_entry),
+            std::slice::from_ref(&next_claude_entry),
+            &disabled_map,
+            &stash_dir,
+            resolve,
+            &rules,
+        )
+        .unwrap();
+        reconcile_backup.commit();
+
+        let reconciled_live: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
+        assert_eq!(reconciled_live["statusLine"]["type"], "command");
+        assert!(reconciled_live.get("trustedWorkspaces").is_none());
+        assert!(reconciled_live.get("hooks").is_none());
+
+        let reconciled_stash: Value = serde_json::from_str(
+            &fs::read_to_string(stash_dir.join("claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(reconciled_stash.get("statusLine").is_none());
+        assert_eq!(reconciled_stash["trustedWorkspaces"][0], "D:/work");
+        assert!(reconciled_stash.get("hooks").is_some());
+
+        // 重新启用：暂存字段全部无损合并回本机配置
+        set_extra_path_local_active_with_rules(
+            &next_claude_entry,
+            true,
+            true,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+        set_extra_path_local_active_with_rules(
+            &codex_entry,
+            true,
+            true,
+            &stash_dir,
+            resolve,
+            &[],
+            &rules,
+        )
+        .unwrap();
+
+        let final_claude: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
+        assert_eq!(final_claude["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-local");
+        assert_eq!(final_claude["env"]["MY_SYNC_VAR"], "v1");
+        assert!(final_claude.get("hooks").is_some());
+        assert_eq!(final_claude["statusLine"]["type"], "command");
+        assert_eq!(final_claude["trustedWorkspaces"][0], "D:/work");
+
+        let final_codex = fs::read_to_string(&codex_config_path).unwrap();
+        assert!(final_codex.contains("# keep header comment"));
+        assert!(final_codex.contains("model = \"gpt-5\""));
+        assert!(final_codex.contains("approval_policy = \"on-request\""));
+        assert!(!stash_dir.exists());
+    }
+
+    #[test]
+    fn cloud_sync_packs_from_and_restores_into_stash_when_locally_disabled() {
+        let sender_tmp = tempdir().unwrap();
+        let receiver_tmp = tempdir().unwrap();
+
+        let sender_claude = sender_tmp.path().join(".claude");
+        let sender_qoder = sender_tmp.path().join(".qoder");
+        fs::create_dir_all(sender_claude.join("hooks")).unwrap();
+        fs::create_dir_all(&sender_qoder).unwrap();
+        fs::write(
+            sender_claude.join("hooks").join("run.sh"),
+            "echo from-sender-v2\n",
+        )
+        .unwrap();
+        fs::write(
+            sender_claude.join("settings.json"),
+            "{\n  \"env\": { \"ANTHROPIC_AUTH_TOKEN\": \"sk-sender\", \"SYNC_FLAG\": \"remote\" },\n  \"hooks\": { \"Stop\": [] },\n  \"trustedWorkspaces\": [\"/sender\"]\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            sender_qoder.join("settings.json"),
+            "{\n  \"providers\": { \"p\": {} },\n  \"general\": { \"vimMode\": true }\n}\n",
+        )
+        .unwrap();
+
+        let sender_rules = vec![
+            ManagedConfigRule {
+                path: sender_claude.join("settings.json"),
+                kind: ManagedConfigKind::ClaudeSettingsJson,
+            },
+            ManagedConfigRule {
+                path: sender_qoder.join("settings.json"),
+                kind: ManagedConfigKind::QoderSettingsJson,
+            },
+        ];
+
+        let entries = vec![
+            entry(SyncExtraRoot::Claude, "hooks", true),
+            entry_with_filter(
+                SyncExtraRoot::Claude,
+                "settings.json",
+                true,
+                SyncExtraJsonFilterMode::Exclude,
+                &[&["trustedWorkspaces"]],
+            ),
+            entry(SyncExtraRoot::Qoder, "settings.json", true),
+        ];
+
+        let sender_zip = sender_tmp.path().join("sender-extra.zip");
+        assert!(zip_extra_paths_with_rules(
+            &entries,
+            &sender_zip,
+            |r| match r {
+                SyncExtraRoot::Claude => Ok(sender_claude.clone()),
+                SyncExtraRoot::Qoder => Ok(sender_qoder.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &sender_rules,
+        )
+        .unwrap());
+
+        // 接收端设备：claude/hooks、claude/settings.json 与尚未安装根目录的 qoder/settings.json 均设为“本机停用”
+        let receiver_claude = receiver_tmp.path().join(".claude");
+        let receiver_qoder = receiver_tmp.path().join(".qoder"); // 故意不创建目录
+        let receiver_stash = receiver_tmp.path().join("extra-stash");
+        fs::create_dir_all(&receiver_claude).unwrap();
+        fs::write(
+            receiver_claude.join("settings.json"),
+            "{\n  \"env\": { \"ANTHROPIC_AUTH_TOKEN\": \"sk-receiver\" },\n  \"trustedWorkspaces\": [\"D:/receiver\"]\n}\n",
+        )
+        .unwrap();
+
+        let receiver_rules = vec![
+            ManagedConfigRule {
+                path: receiver_claude.join("settings.json"),
+                kind: ManagedConfigKind::ClaudeSettingsJson,
+            },
+            ManagedConfigRule {
+                path: receiver_qoder.join("settings.json"),
+                kind: ManagedConfigKind::QoderSettingsJson,
+            },
+        ];
+        let mut disabled_map = BTreeMap::new();
+        disabled_map.insert(
+            "claude".to_string(),
+            vec!["hooks".to_string(), "settings.json".to_string()],
+        );
+        disabled_map.insert("qoder".to_string(), vec!["settings.json".to_string()]);
+
+        let staged = extract_extra_zip_to_staging(&fs::read(&sender_zip).unwrap()).unwrap();
+        let restore_backup = apply_staged_extra_paths_with_local_state(
+            &staged,
+            &entries,
+            |r| match r {
+                SyncExtraRoot::Claude => Ok(receiver_claude.clone()),
+                SyncExtraRoot::Qoder => Ok(receiver_qoder.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &receiver_rules,
+            &disabled_map,
+            Some(&receiver_stash),
+        )
+        .unwrap();
+        restore_backup.commit();
+
+        // 验证接收端业务磁盘未被写入停用项，甚至未创建 ~/.qoder 目录，而暂存区已更新为远端最新内容
+        assert!(!receiver_claude.join("hooks").exists());
+        assert!(!receiver_qoder.exists());
+        let receiver_live_claude: Value = serde_json::from_str(
+            &fs::read_to_string(receiver_claude.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receiver_live_claude["env"]["ANTHROPIC_AUTH_TOKEN"],
+            "sk-receiver"
+        );
+        assert!(receiver_live_claude["env"].get("SYNC_FLAG").is_none());
+        assert!(receiver_live_claude.get("hooks").is_none());
+        assert_eq!(receiver_live_claude["trustedWorkspaces"][0], "D:/receiver");
+
+        assert_eq!(
+            fs::read_to_string(receiver_stash.join("claude").join("hooks").join("run.sh")).unwrap(),
+            "echo from-sender-v2\n"
+        );
+
+        // 即使接收端未创建 ~/.qoder，检视 qoder/settings.json 字段树仍能从暂存区读取
+        let qoder_inspect = inspect_sync_extra_json_fields_with_local_state(
+            SyncExtraRoot::Qoder,
+            "settings.json",
+            |r| match r {
+                SyncExtraRoot::Qoder => Ok(receiver_qoder.clone()),
+                _ => unreachable!(),
+            },
+            &receiver_rules,
+            &disabled_map,
+            Some(&receiver_stash),
+            None,
+        )
+        .unwrap();
+        assert!(qoder_inspect.exists);
+        assert!(qoder_inspect.nodes.iter().any(|n| n.key == "general"));
+
+        // 从接收端执行上传打包：自动从 extra-stash 读取停用项打包进 extra.zip，不丢失远端文件
+        let reupload_zip = receiver_tmp.path().join("reupload-extra.zip");
+        assert!(zip_extra_paths_with_local_state(
+            &entries,
+            &reupload_zip,
+            |r| match r {
+                SyncExtraRoot::Claude => Ok(receiver_claude.clone()),
+                SyncExtraRoot::Qoder => Ok(receiver_qoder.clone()),
+                _ => unreachable!(),
+            },
+            &[],
+            &receiver_rules,
+            &disabled_map,
+            Some(&receiver_stash),
+        )
+        .unwrap());
+        let reuploaded_staged =
+            extract_extra_zip_to_staging(&fs::read(&reupload_zip).unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(
+                reuploaded_staged.entry_source(SyncExtraRoot::Claude, "hooks/run.sh")
+            )
+            .unwrap(),
+            "echo from-sender-v2\n"
+        );
+        let reuploaded_qoder: Value = serde_json::from_str(
+            &fs::read_to_string(
+                reuploaded_staged.entry_source(SyncExtraRoot::Qoder, "settings.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reuploaded_qoder["general"]["vimMode"], true);
+
+        // 随后在接收端开启“本机生效”：暂存区最新远端内容立即落盘合并
+        for item in &entries {
+            set_extra_path_local_active_with_rules(
+                item,
+                true,
+                true,
+                &receiver_stash,
+                |r| match r {
+                    SyncExtraRoot::Claude => Ok(receiver_claude.clone()),
+                    SyncExtraRoot::Qoder => Ok(receiver_qoder.clone()),
+                    _ => unreachable!(),
+                },
+                &[],
+                &receiver_rules,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(receiver_claude.join("hooks").join("run.sh")).unwrap(),
+            "echo from-sender-v2\n"
+        );
+        let activated_claude: Value = serde_json::from_str(
+            &fs::read_to_string(receiver_claude.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            activated_claude["env"]["ANTHROPIC_AUTH_TOKEN"],
+            "sk-receiver"
+        );
+        assert_eq!(activated_claude["env"]["SYNC_FLAG"], "remote");
+        assert!(activated_claude.get("hooks").is_some());
+        assert_eq!(activated_claude["trustedWorkspaces"][0], "D:/receiver");
+        let activated_qoder: Value = serde_json::from_str(
+            &fs::read_to_string(receiver_qoder.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(activated_qoder["general"]["vimMode"], true);
+        assert!(!receiver_stash.exists());
     }
 }

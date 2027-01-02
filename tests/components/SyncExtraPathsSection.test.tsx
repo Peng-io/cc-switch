@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { isValidElement, type ReactNode } from "react";
+import { forwardRef, isValidElement, type ReactNode } from "react";
 
 import {
   SYNC_EXTRA_ROOTS,
@@ -21,6 +22,7 @@ import enLocale from "@/i18n/locales/en.json";
 import deLocale from "@/i18n/locales/de.json";
 import jaLocale from "@/i18n/locales/ja.json";
 import koLocale from "@/i18n/locales/ko.json";
+import ptBrLocale from "@/i18n/locales/pt-BR.json";
 import ruLocale from "@/i18n/locales/ru.json";
 import trLocale from "@/i18n/locales/tr.json";
 
@@ -39,9 +41,14 @@ vi.mock("react-i18next", () => ({
     t: (key: string, params?: Record<string, unknown>) => {
       if (params?.dir) return `${key}:${params.dir}`;
       if (params?.name) return `${key}:${params.name}`;
+      if (params?.error && key.endsWith(".toggleLocalActiveFailed")) {
+        return `${key}:${params.error}`;
+      }
       if (
         params?.path &&
-        (key.includes(".jsonFilter.") || key.endsWith(".configureJsonFilter"))
+        (key.includes(".jsonFilter.") ||
+          key.endsWith(".configureJsonFilter") ||
+          key.endsWith(".toggleItem"))
       ) {
         return `${key}:${params.path}`;
       }
@@ -65,24 +72,15 @@ vi.mock("@/components/shell/AppGlyph", () => ({
 }));
 
 vi.mock("@/components/ui/button", () => ({
-  Button: ({ children, ...props }: any) => (
-    <button {...props}>{children}</button>
-  ),
+  Button: forwardRef<HTMLButtonElement, any>(({ children, ...props }, ref) => (
+    <button ref={ref} {...props}>
+      {children}
+    </button>
+  )),
 }));
 
 vi.mock("@/components/ui/input", () => ({
   Input: (props: any) => <input {...props} />,
-}));
-
-vi.mock("@/components/ui/switch", () => ({
-  Switch: ({ checked, onCheckedChange, ...props }: any) => (
-    <button
-      role="switch"
-      aria-checked={checked}
-      onClick={() => onCheckedChange?.(!checked)}
-      {...props}
-    />
-  ),
 }));
 
 function extractText(node: ReactNode): string {
@@ -130,6 +128,8 @@ const { settingsApiMock } = vi.hoisted(() => ({
   settingsApiMock: {
     getSyncExtraPaths: vi.fn(),
     setSyncExtraPaths: vi.fn(),
+    getDisabledSyncExtraPaths: vi.fn(),
+    setSyncExtraPathLocalActive: vi.fn(),
     getSyncExtraRoots: vi.fn(),
     listSyncExtraRootEntries: vi.fn(),
     inspectSyncExtraJsonFields: vi.fn(),
@@ -191,6 +191,8 @@ describe("SyncExtraPathsSection", () => {
     toastErrorMock.mockReset();
     settingsApiMock.getSyncExtraPaths.mockReset();
     settingsApiMock.setSyncExtraPaths.mockReset();
+    settingsApiMock.getDisabledSyncExtraPaths.mockReset();
+    settingsApiMock.setSyncExtraPathLocalActive.mockReset();
     settingsApiMock.getSyncExtraRoots.mockReset();
     settingsApiMock.listSyncExtraRootEntries.mockReset();
     settingsApiMock.inspectSyncExtraJsonFields.mockReset();
@@ -199,6 +201,8 @@ describe("SyncExtraPathsSection", () => {
     settingsApiMock.setSyncExtraPaths.mockImplementation(
       async (paths: SyncExtraPathEntry[]) => paths,
     );
+    settingsApiMock.getDisabledSyncExtraPaths.mockResolvedValue({});
+    settingsApiMock.setSyncExtraPathLocalActive.mockResolvedValue({});
     settingsApiMock.getSyncExtraRoots.mockResolvedValue(ALL_MOCK_ROOTS);
     settingsApiMock.listSyncExtraRootEntries.mockResolvedValue({
       root: "claude",
@@ -219,7 +223,7 @@ describe("SyncExtraPathsSection", () => {
     } satisfies SyncExtraJsonInspectResult);
   });
 
-  it("covers every AppId in order and defines i18n labels in all 8 locales", () => {
+  it("covers every AppId in order and defines i18n labels in all 9 locales", () => {
     const distinctAppsInOrder: string[] = [];
     for (const root of SYNC_EXTRA_ROOTS) {
       if (distinctAppsInOrder[distinctAppsInOrder.length - 1] !== root.app) {
@@ -238,6 +242,7 @@ describe("SyncExtraPathsSection", () => {
       deLocale,
       jaLocale,
       koLocale,
+      ptBrLocale,
       ruLocale,
       trLocale,
     ];
@@ -249,6 +254,15 @@ describe("SyncExtraPathsSection", () => {
       expect(syncExtra.browse).toBeTruthy();
       expect(syncExtra.emptyForRoot).toBeTruthy();
       expect(syncExtra.loadFailed).toBeTruthy();
+      expect(syncExtra.toggleLocalActiveFailed).toBeTruthy();
+      expect(syncExtra.statusActiveAndSync).toBeTruthy();
+      expect(syncExtra.statusLocalOnly).toBeTruthy();
+      expect(syncExtra.statusSyncOnly).toBeTruthy();
+      expect(syncExtra.statusPaused).toBeTruthy();
+      expect(syncExtra.optionLocalActive).toBeTruthy();
+      expect(syncExtra.optionLocalActiveDesc).toBeTruthy();
+      expect(syncExtra.optionCloudSync).toBeTruthy();
+      expect(syncExtra.optionCloudSyncDesc).toBeTruthy();
       expect(syncExtra.filterFields).toBeTruthy();
       expect(syncExtra.filterBadgeExclude).toBeTruthy();
       expect(syncExtra.filterBadgeInclude).toBeTruthy();
@@ -482,6 +496,7 @@ describe("SyncExtraPathsSection", () => {
   });
 
   it("toggles and removes entries in filtered view without affecting other roots", async () => {
+    const user = userEvent.setup();
     settingsApiMock.getSyncExtraPaths.mockResolvedValue([
       { root: "claude", path: "hooks", enabled: true },
       { root: "agy_desktop", path: "global_workflows", enabled: true },
@@ -499,7 +514,16 @@ describe("SyncExtraPathsSection", () => {
     expect(await screen.findByText("global_workflows")).toBeInTheDocument();
     expect(screen.queryByText("hooks")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("switch"));
+    await user.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:global_workflows",
+      }),
+    );
+    const cloudCheckbox = await screen.findByRole("menuitemcheckbox", {
+      name: /settings\.syncExtraPaths\.optionCloudSync/,
+    });
+    expect(cloudCheckbox).toHaveAttribute("aria-checked", "true");
+    await user.click(cloudCheckbox);
 
     await waitFor(() => {
       expect(settingsApiMock.setSyncExtraPaths).toHaveBeenCalledWith([
@@ -507,6 +531,8 @@ describe("SyncExtraPathsSection", () => {
         { root: "agy_desktop", path: "global_workflows", enabled: false },
       ]);
     });
+
+    await user.keyboard("{Escape}");
 
     fireEvent.click(
       screen.getByRole("button", {
@@ -518,6 +544,127 @@ describe("SyncExtraPathsSection", () => {
       expect(settingsApiMock.setSyncExtraPaths).toHaveBeenLastCalledWith([
         { root: "claude", path: "hooks", enabled: true },
       ]);
+    });
+  });
+
+  it("controls per-device local activation via dropdown checkboxes and renders all four status combinations", async () => {
+    const user = userEvent.setup();
+    settingsApiMock.getSyncExtraPaths.mockResolvedValue([
+      { root: "claude", path: "hooks", enabled: true },
+      { root: "claude", path: "local-notes.md", enabled: false },
+      { root: "claude", path: "Hooks-Stashed/Guard.sh", enabled: true },
+      { root: "claude", path: "paused.json", enabled: false },
+    ]);
+    settingsApiMock.getDisabledSyncExtraPaths.mockResolvedValue({
+      claude: ["hooks-stashed/guard.sh", "paused.json"],
+    });
+    settingsApiMock.setSyncExtraPathLocalActive.mockImplementation(
+      async (_root: string, path: string, active: boolean) => {
+        if (path === "hooks" && !active) {
+          return {
+            claude: ["hooks", "hooks-stashed/guard.sh", "paused.json"],
+          };
+        }
+        if (path === "hooks" && active) {
+          return {
+            claude: ["hooks-stashed/guard.sh", "paused.json"],
+          };
+        }
+        throw new Error("File is locked by running process");
+      },
+    );
+
+    renderSection();
+
+    expect(await screen.findByText("hooks")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:hooks",
+      }),
+    ).toHaveTextContent("settings.syncExtraPaths.statusActiveAndSync");
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:local-notes.md",
+      }),
+    ).toHaveTextContent("settings.syncExtraPaths.statusLocalOnly");
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:Hooks-Stashed/Guard.sh",
+      }),
+    ).toHaveTextContent("settings.syncExtraPaths.statusSyncOnly");
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:paused.json",
+      }),
+    ).toHaveTextContent("settings.syncExtraPaths.statusPaused");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:hooks",
+      }),
+    );
+
+    const localCheckbox = await screen.findByRole("menuitemcheckbox", {
+      name: /settings\.syncExtraPaths\.optionLocalActive/,
+    });
+    const syncCheckbox = screen.getByRole("menuitemcheckbox", {
+      name: /settings\.syncExtraPaths\.optionCloudSync/,
+    });
+    expect(localCheckbox).toHaveAttribute("aria-checked", "true");
+    expect(syncCheckbox).toHaveAttribute("aria-checked", "true");
+
+    // 取消勾选“本机生效”，菜单保持打开且勾选态立即更新为 false
+    await user.click(localCheckbox);
+    await waitFor(() => {
+      expect(settingsApiMock.setSyncExtraPathLocalActive).toHaveBeenCalledWith(
+        "claude",
+        "hooks",
+        false,
+      );
+    });
+    await waitFor(() => {
+      expect(localCheckbox).toHaveAttribute("aria-checked", "false");
+    });
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:hooks",
+        hidden: true,
+      }),
+    ).toHaveTextContent("settings.syncExtraPaths.statusSyncOnly");
+
+    // 重新勾选“本机生效”，状态恢复为“已生效 · 云同步”
+    await user.click(localCheckbox);
+    await waitFor(() => {
+      expect(
+        settingsApiMock.setSyncExtraPathLocalActive,
+      ).toHaveBeenLastCalledWith("claude", "hooks", true);
+    });
+    await waitFor(() => {
+      expect(localCheckbox).toHaveAttribute("aria-checked", "true");
+    });
+
+    await user.keyboard("{Escape}");
+    expect(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:hooks",
+      }),
+    ).toHaveTextContent("settings.syncExtraPaths.statusActiveAndSync");
+
+    // 切换失败时展示错误提示且不篡改原有状态
+    await user.click(
+      screen.getByRole("button", {
+        name: "settings.syncExtraPaths.toggleItem:local-notes.md",
+      }),
+    );
+    await user.click(
+      await screen.findByRole("menuitemcheckbox", {
+        name: /settings\.syncExtraPaths\.optionLocalActive/,
+      }),
+    );
+    await waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith(
+        "settings.syncExtraPaths.toggleLocalActiveFailed:File is locked by running process",
+      );
     });
   });
 

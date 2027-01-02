@@ -70,6 +70,8 @@ fn merge_settings_for_save(
     incoming.managed_apps = existing.managed_apps.clone();
     // 功能开关同理，只经 set_feature_enabled 改（重新打开时要补一次同步）。
     incoming.disabled_features = existing.disabled_features.clone();
+    // 自定义同步路径的本机生效名单只经 set_sync_extra_path_local_active 改（同时搬运暂存区）。
+    incoming.disabled_sync_extra_paths = existing.disabled_sync_extra_paths.clone();
     incoming
 }
 
@@ -1185,6 +1187,28 @@ mod tests {
             assert_eq!(
                 merge_settings_for_save(incoming, &existing).managed_apps,
                 existing.managed_apps
+            );
+        }
+    }
+
+    #[test]
+    fn full_save_cannot_change_disabled_sync_extra_paths() {
+        let mut disabled = std::collections::BTreeMap::new();
+        disabled.insert("claude".to_string(), vec!["hooks".to_string()]);
+        let existing = AppSettings {
+            disabled_sync_extra_paths: disabled,
+            ..AppSettings::default()
+        };
+        let mut stale_other = std::collections::BTreeMap::new();
+        stale_other.insert("codex".to_string(), vec!["rules".to_string()]);
+        for stale in [std::collections::BTreeMap::new(), stale_other] {
+            let incoming = AppSettings {
+                disabled_sync_extra_paths: stale,
+                ..AppSettings::default()
+            };
+            assert_eq!(
+                merge_settings_for_save(incoming, &existing).disabled_sync_extra_paths,
+                existing.disabled_sync_extra_paths
             );
         }
     }

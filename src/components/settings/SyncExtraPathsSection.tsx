@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   AlertCircle,
+  ChevronDown,
   FolderOpen,
   FolderPlus,
   Info,
@@ -14,8 +15,13 @@ import { toast } from "@/lib/toast";
 import { settingsApi, type AppId } from "@/lib/api";
 import { AppGlyph, type AppGlyphBadge } from "@/components/shell/AppGlyph";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -344,6 +350,28 @@ export function SyncExtraPathsSection() {
     queryFn: () => settingsApi.getSyncExtraRoots(),
   });
 
+  const { data: disabledPathsMap = {}, isLoading: isLoadingDisabled } =
+    useQuery({
+      queryKey: ["disabledSyncExtraPaths"],
+      queryFn: () =>
+        typeof settingsApi.getDisabledSyncExtraPaths === "function"
+          ? settingsApi.getDisabledSyncExtraPaths()
+          : Promise.resolve({} as Record<string, string[]>),
+    });
+
+  const disabledKeySet = useMemo(() => {
+    const set = new Set<string>();
+    for (const [rootId, list] of Object.entries(disabledPathsMap)) {
+      if (!Array.isArray(list)) continue;
+      for (const relPath of list) {
+        if (typeof relPath === "string") {
+          set.add(`${rootId}:${relPath.toLowerCase()}`);
+        }
+      }
+    }
+    return set;
+  }, [disabledPathsMap]);
+
   const rootDirMap = useMemo(() => {
     const map = new Map<SyncExtraRoot, string>();
     for (const item of roots) {
@@ -383,6 +411,11 @@ export function SyncExtraPathsSection() {
       settingsApi.setSyncExtraPaths(nextPaths),
     onSuccess: (saved) => {
       queryClient.setQueryData(["syncExtraPaths"], saved);
+      if (typeof settingsApi.getDisabledSyncExtraPaths === "function") {
+        void queryClient.invalidateQueries({
+          queryKey: ["disabledSyncExtraPaths"],
+        });
+      }
     },
     onError: (error) => {
       toast.error(
@@ -393,7 +426,33 @@ export function SyncExtraPathsSection() {
     },
   });
 
-  const canMutate = !isLoading && !isError && !saveMutation.isPending;
+  const localActiveMutation = useMutation({
+    mutationFn: ({
+      root,
+      path,
+      active,
+    }: {
+      root: SyncExtraRoot;
+      path: string;
+      active: boolean;
+    }) => settingsApi.setSyncExtraPathLocalActive(root, path, active),
+    onSuccess: (updatedMap, variables) => {
+      queryClient.setQueryData(["disabledSyncExtraPaths"], updatedMap);
+      void queryClient.invalidateQueries({
+        queryKey: ["syncExtraJsonFields", variables.root, variables.path],
+      });
+    },
+    onError: (error) => {
+      toast.error(
+        t("settings.syncExtraPaths.toggleLocalActiveFailed", {
+          error: (error as Error)?.message ?? String(error),
+        }),
+      );
+    },
+  });
+
+  const isMutating = saveMutation.isPending || localActiveMutation.isPending;
+  const canMutate = !isLoading && !isLoadingDisabled && !isError && !isMutating;
 
   const handleAdd = async () => {
     if (!canMutate) return;
@@ -459,6 +518,22 @@ export function SyncExtraPathsSection() {
     );
     try {
       await saveMutation.mutateAsync(next);
+    } catch {
+      // onError already displays toast
+    }
+  };
+
+  const handleToggleLocalActive = async (
+    target: SyncExtraPathEntry,
+    active: boolean,
+  ) => {
+    if (!canMutate) return;
+    try {
+      await localActiveMutation.mutateAsync({
+        root: target.root,
+        path: target.path,
+        active,
+      });
     } catch {
       // onError already displays toast
     }
@@ -686,6 +761,23 @@ export function SyncExtraPathsSection() {
           {visiblePaths.map((item) => {
             const rootMeta = SYNC_EXTRA_ROOT_MAP.get(item.root);
             const itemKey = `${item.root}:${item.path}`;
+            const isLocalActive = !disabledKeySet.has(
+              `${item.root}:${item.path.toLowerCase()}`,
+            );
+            const statusLabel = isLocalActive
+              ? item.enabled
+                ? t("settings.syncExtraPaths.statusActiveAndSync")
+                : t("settings.syncExtraPaths.statusLocalOnly")
+              : item.enabled
+                ? t("settings.syncExtraPaths.statusSyncOnly")
+                : t("settings.syncExtraPaths.statusPaused");
+            const statusDotClass = isLocalActive
+              ? item.enabled
+                ? "bg-emerald-500"
+                : "bg-amber-500"
+              : item.enabled
+                ? "bg-sky-500"
+                : "bg-fg-2/40";
             const canFilterFields = isFilterableConfigPath(item.path);
             const filterCount = item.jsonFilter?.paths.length ?? 0;
             const filterButtonLabel =
@@ -715,7 +807,12 @@ export function SyncExtraPathsSection() {
                     )}
                     <span>{rootLabelMap.get(item.root) ?? item.root}</span>
                   </span>
-                  <code className="truncate text-xs text-fg-1">
+                  <code
+                    className={cn(
+                      "truncate text-xs",
+                      isLocalActive ? "text-fg-1" : "text-fg-2",
+                    )}
+                  >
                     {item.path}
                   </code>
                 </div>
@@ -744,16 +841,70 @@ export function SyncExtraPathsSection() {
                       <span>{filterButtonLabel}</span>
                     </Button>
                   )}
-                  <Switch
-                    checked={item.enabled}
-                    onCheckedChange={(checked) =>
-                      void handleToggle(item, checked)
-                    }
-                    disabled={!canMutate}
-                    aria-label={t("settings.syncExtraPaths.toggleItem", {
-                      path: item.path,
-                    })}
-                  />
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className={cn(
+                          "h-7 gap-1.5 px-2.5 text-[11px]",
+                          !isLocalActive && !item.enabled && "text-fg-2",
+                        )}
+                        disabled={!canMutate}
+                        aria-label={t("settings.syncExtraPaths.toggleItem", {
+                          path: item.path,
+                        })}
+                      >
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 shrink-0 rounded-full",
+                            statusDotClass,
+                          )}
+                        />
+                        <span>{statusLabel}</span>
+                        <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-60 p-1">
+                      <DropdownMenuCheckboxItem
+                        checked={isLocalActive}
+                        disabled={!canMutate}
+                        onSelect={(event) => event.preventDefault()}
+                        onCheckedChange={(checked) =>
+                          void handleToggleLocalActive(item, checked === true)
+                        }
+                        className="items-start py-2"
+                      >
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-xs font-medium leading-none">
+                            {t("settings.syncExtraPaths.optionLocalActive")}
+                          </span>
+                          <span className="text-[11px] leading-snug text-fg-2">
+                            {t("settings.syncExtraPaths.optionLocalActiveDesc")}
+                          </span>
+                        </div>
+                      </DropdownMenuCheckboxItem>
+                      <DropdownMenuCheckboxItem
+                        checked={item.enabled}
+                        disabled={!canMutate}
+                        onSelect={(event) => event.preventDefault()}
+                        onCheckedChange={(checked) =>
+                          void handleToggle(item, checked === true)
+                        }
+                        className="items-start py-2"
+                      >
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-xs font-medium leading-none">
+                            {t("settings.syncExtraPaths.optionCloudSync")}
+                          </span>
+                          <span className="text-[11px] leading-snug text-fg-2">
+                            {t("settings.syncExtraPaths.optionCloudSyncDesc")}
+                          </span>
+                        </div>
+                      </DropdownMenuCheckboxItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                   <Button
                     type="button"
                     variant="ghost"
